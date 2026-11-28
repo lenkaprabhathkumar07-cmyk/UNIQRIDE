@@ -1,0 +1,6 @@
+{
+  "name": "UNIQRIDE",
+  "description": "Campus electric two-wheeler mobility platform with conversational student booking, private admin dispatch, and driver operations.",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
