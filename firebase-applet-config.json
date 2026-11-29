@@ -3,6 +3,7 @@
   "appId": "1:500325500058:web:1a075f8fb53efc8bc60b23",
   "apiKey": "AIzaSyCTGUYuQXLBn36IaBzBen4vn0HKVldflKA",
   "authDomain": "aerobic-edge-hk4jk.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-uniqride-b5bb64d9-cf96-49f7-86d0-a8e9ac218db0",
   "storageBucket": "aerobic-edge-hk4jk.firebasestorage.app",
   "messagingSenderId": "500325500058",
   "measurementId": "",

@@ -9,6 +9,7 @@ import {
   serial,
   text,
   timestamp,
+  uuid,
 } from 'drizzle-orm/pg-core';
 
 // 1. profiles
@@ -16,6 +17,7 @@ export const profiles = pgTable(
   'profiles',
   {
     id: serial('id').primaryKey(),
+    authUserId: uuid('auth_user_id').unique(),
     uid: text('uid').unique(),
     role: text('role').notNull(), // 'student' | 'driver' | 'admin'
     fullName: text('full_name').notNull(),
@@ -176,7 +178,10 @@ export const bookingOtp = pgTable(
       .references(() => bookings.id, { onDelete: 'cascade' })
       .notNull()
       .unique(),
-    otpCode: text('otp_code').notNull(),
+    otpCode: text('otp_code'),
+    otpHash: text('otp_hash'),
+    attemptCount: integer('attempt_count').default(0).notNull(),
+    maxAttempts: integer('max_attempts').default(5).notNull(),
     isUsed: boolean('is_used').default(false).notNull(),
     expiresAt: timestamp('expires_at').notNull(),
     usedAt: timestamp('used_at'),

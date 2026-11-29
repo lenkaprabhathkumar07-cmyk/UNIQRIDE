@@ -1,3 +1,14 @@
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const WS_BASE_URL = (import.meta.env.VITE_WS_BASE_URL || '').trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(url: string): string {
+  if (!API_BASE_URL || /^https?:\/\//i.test(url)) {
+    return url;
+  }
+  const normalizedPath = url.startsWith('/') ? url : `/${url}`;
+  return `${API_BASE_URL}${normalizedPath}`;
+}
+
 export async function apiFetch<T = unknown>(
   url: string,
   options: RequestInit = {},
@@ -10,7 +21,7 @@ export async function apiFetch<T = unknown>(
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const res = await fetch(url, {
+  const res = await fetch(resolveApiUrl(url), {
     ...options,
     headers,
   });
@@ -21,7 +32,7 @@ export async function apiFetch<T = unknown>(
   return data as T;
 }
 
-export function compressImageFile(file: File, maxDim = 1200): Promise<string> {
+export function compressImageFile(file: File, maxDim = 960): Promise<string> {
   return new Promise((resolve, reject) => {
     if (!file.type.startsWith('image/')) {
       reject(new Error('Please select a valid image file (JPG, PNG, or WebP).'));
@@ -52,7 +63,7 @@ export function compressImageFile(file: File, maxDim = 1200): Promise<string> {
           return;
         }
         ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.85));
+        resolve(canvas.toDataURL('image/jpeg', 0.78));
       };
       img.src = String(reader.result);
     };
@@ -110,6 +121,12 @@ export function getUpcomingDates(days = 7): { value: string; label: string; sub:
 }
 
 export function getWsUrl(): string {
+  if (WS_BASE_URL) {
+    return `${WS_BASE_URL}/ws`;
+  }
+  if (API_BASE_URL && /^https?:\/\//i.test(API_BASE_URL)) {
+    return `${API_BASE_URL.replace(/^http/i, 'ws')}/ws`;
+  }
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${protocol}//${window.location.host}/ws`;
 }

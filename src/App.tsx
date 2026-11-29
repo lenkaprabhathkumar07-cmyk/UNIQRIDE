@@ -14,7 +14,8 @@ function normalizePath(pathname: string): string {
 
 function resolvePortalRoute(pathname: string): AppRoute {
   const clean = normalizePath(pathname);
-  if (clean === '/admin') return 'admin_login';
+  // TEMPORARY VISUAL PREVIEW: show Admin Login page at '/' while preserving /admin, /admin/dashboard, /student, and /driver
+  if (clean === '/' || clean === '/admin') return 'admin_login';
   if (clean.startsWith('/admin/')) return 'admin_dashboard';
   if (clean === '/driver' || clean.startsWith('/driver/')) return 'driver';
   return 'student';

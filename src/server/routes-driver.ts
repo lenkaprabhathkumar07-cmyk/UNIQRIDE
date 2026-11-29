@@ -1,16 +1,4 @@
 import { Router } from 'express';
-import { and, desc, eq, inArray, or } from 'drizzle-orm';
-import { db } from '../db/index.ts';
-import {
-  bookingOtp,
-  bookings,
-  driverDocuments,
-  driverLocations,
-  drivers,
-  profiles,
-  rideHistory,
-  students,
-} from '../db/schema.ts';
 import {
   generateFourDigitOtp,
   hashPassword,
@@ -19,10 +7,18 @@ import {
   verifyPassword,
 } from '../lib/auth-utils.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
+import { createEphemeralAuthClient, requireSupabaseAdmin } from '../lib/supabase-admin.ts';
 import {
   appendStudentChatMessage,
   AuthedRequest,
   createNotification,
+  ensureSupabaseAuthUser,
+  getSetting,
+  mapBookingRow,
+  mapDriverDocumentRow,
+  mapDriverLocationRow,
+  mapDriverRow,
+  mapRideHistoryRow,
   requireAuth,
 } from './helpers.ts';
 import { broadcastToAdmin, broadcastToStudent } from './ws.ts';
@@ -30,78 +26,108 @@ import { broadcastToAdmin, broadcastToStudent } from './ws.ts';
 export const driverRouter = Router();
 
 async function hydrateDriverState(driverId: number) {
-  const [driverRow] = await db
-    .select({
-      driver: drivers,
-      profile: {
-        id: profiles.id,
-        fullName: profiles.fullName,
-        phone: profiles.phone,
-        email: profiles.email,
-        avatarUrl: profiles.avatarUrl,
-      },
-    })
-    .from(drivers)
-    .innerJoin(profiles, eq(drivers.profileId, profiles.id))
-    .where(eq(drivers.id, driverId))
-    .limit(1);
+  const supabaseAdmin = requireSupabaseAdmin();
 
+  const { data: driverRow, error: drvErr } = await supabaseAdmin
+    .from('drivers')
+    .select('*')
+    .eq('id', driverId)
+    .maybeSingle();
+  if (drvErr) throw new Error(drvErr.message);
   if (!driverRow) return null;
 
-  const docs = await db.select().from(driverDocuments).where(eq(driverDocuments.driverId, driverId));
+  const { data: profileRow, error: profErr } = await supabaseAdmin
+    .from('profiles')
+    .select('id, full_name, phone, email, avatar_url')
+    .eq('id', driverRow.profile_id)
+    .maybeSingle();
+  if (profErr) throw new Error(profErr.message);
+  if (!profileRow) return null;
 
-  const assignedBookings = await db
-    .select({
-      booking: bookings,
-      student: students,
-      studentProfile: {
-        fullName: profiles.fullName,
-        phone: profiles.phone,
-      },
-    })
-    .from(bookings)
-    .innerJoin(students, eq(bookings.studentId, students.id))
-    .innerJoin(profiles, eq(students.profileId, profiles.id))
-    .where(eq(bookings.driverId, driverId))
-    .orderBy(desc(bookings.createdAt));
+  const [docRes, bookRes, histRes] = await Promise.all([
+    supabaseAdmin.from('driver_documents').select('*').eq('driver_id', driverId),
+    supabaseAdmin
+      .from('bookings')
+      .select('*')
+      .eq('driver_id', driverId)
+      .order('created_at', { ascending: false }),
+    supabaseAdmin
+      .from('ride_history')
+      .select('*')
+      .eq('driver_id', driverId)
+      .order('completed_at', { ascending: false }),
+  ]);
 
-  const history = await db
-    .select()
-    .from(rideHistory)
-    .where(eq(rideHistory.driverId, driverId))
-    .orderBy(desc(rideHistory.completedAt));
+  if (docRes.error) throw new Error(docRes.error.message);
+  if (bookRes.error) throw new Error(bookRes.error.message);
+  if (histRes.error) throw new Error(histRes.error.message);
+
+  const rawBookings = (bookRes.data || []).map(mapBookingRow);
+  const studentIds = Array.from(new Set(rawBookings.map((b) => b.studentId)));
+
+  let studentRows: any[] = [];
+  let studentProfiles: any[] = [];
+  if (studentIds.length > 0) {
+    const { data: stData, error: stErr } = await supabaseAdmin
+      .from('students')
+      .select('id, profile_id, college_name')
+      .in('id', studentIds);
+    if (stErr) throw new Error(stErr.message);
+    studentRows = stData || [];
+
+    const stProfileIds = Array.from(new Set(studentRows.map((s) => s.profile_id)));
+    if (stProfileIds.length > 0) {
+      const { data: spData, error: spErr } = await supabaseAdmin
+        .from('profiles')
+        .select('id, full_name, phone')
+        .in('id', stProfileIds);
+      if (spErr) throw new Error(spErr.message);
+      studentProfiles = spData || [];
+    }
+  }
+
+  const mappedDriver = mapDriverRow(driverRow);
 
   return {
     driver: {
-      id: driverRow.driver.id,
-      profileId: driverRow.profile.id,
-      fullName: driverRow.profile.fullName,
-      phone: driverRow.profile.phone,
-      email: driverRow.profile.email,
-      avatarUrl: driverRow.profile.avatarUrl,
-      evBikeModel: driverRow.driver.evBikeModel,
-      vehicleRegNumber: driverRow.driver.vehicleRegNumber,
-      approvalStatus: driverRow.driver.approvalStatus,
-      isOnline: driverRow.driver.isOnline,
-      rejectionReason: driverRow.driver.rejectionReason,
-      totalEarnings: driverRow.driver.totalEarnings,
-      totalRides: driverRow.driver.totalRides,
-      createdAt: driverRow.driver.createdAt,
+      id: mappedDriver.id,
+      profileId: profileRow.id,
+      fullName: profileRow.full_name,
+      phone: profileRow.phone,
+      email: profileRow.email,
+      avatarUrl: profileRow.avatar_url ?? null,
+      evBikeModel: mappedDriver.evBikeModel,
+      vehicleRegNumber: mappedDriver.vehicleRegNumber,
+      approvalStatus: mappedDriver.approvalStatus,
+      isOnline: mappedDriver.isOnline,
+      rejectionReason: mappedDriver.rejectionReason,
+      totalEarnings: mappedDriver.totalEarnings,
+      totalRides: mappedDriver.totalRides,
+      createdAt: mappedDriver.createdAt,
     },
-    documents: docs,
-    bookings: assignedBookings.map((row) => ({
-      ...row.booking,
-      studentName: row.studentProfile.fullName,
-      studentPhone: row.studentProfile.phone,
-      collegeName: row.student.collegeName,
-    })),
-    rideHistory: history,
+    documents: (docRes.data || []).map(mapDriverDocumentRow),
+    bookings: rawBookings.map((b) => {
+      const st = studentRows.find((s) => s.id === b.studentId);
+      const sp = st ? studentProfiles.find((p) => p.id === st.profile_id) : null;
+      return {
+        ...b,
+        studentName: sp?.full_name || 'Student',
+        studentPhone: sp?.phone || '',
+        collegeName: st?.college_name || '',
+      };
+    }),
+    rideHistory: (histRes.data || []).map(mapRideHistoryRow),
   };
 }
 
 // POST /api/driver/register
 driverRouter.post('/register', async (req, res) => {
+  let supabaseAdmin: ReturnType<typeof requireSupabaseAdmin> | null = null;
+  let createdAuthUserId: string | null = null;
+  let createdProfileId: number | null = null;
+
   try {
+    supabaseAdmin = requireSupabaseAdmin();
     const {
       fullName,
       phone,
@@ -129,7 +155,22 @@ driverRouter.post('/register', async (req, res) => {
       !rcDocumentData ||
       !vehiclePhotoData
     ) {
-      return res.status(400).json({ error: 'All driver details, EV bike info, and 5 documents are required.' });
+      return res
+        .status(400)
+        .json({ error: 'All driver details, EV bike info, and 5 documents are required.' });
+    }
+
+    const trimmedName = String(fullName).trim();
+    if (trimmedName.length < 2) {
+      return res.status(400).json({ error: 'Driver full name must be at least 2 characters long.' });
+    }
+    const cleanModel = String(evBikeModel).trim();
+    if (cleanModel.length < 2) {
+      return res.status(400).json({ error: 'EV bike model must be at least 2 characters long.' });
+    }
+    const cleanReg = String(vehicleRegNumber).trim().toUpperCase();
+    if (cleanReg.length < 4) {
+      return res.status(400).json({ error: 'Vehicle registration number must be at least 4 characters long.' });
     }
 
     const cleanPhone = String(phone).replace(/\s+/g, '');
@@ -137,85 +178,158 @@ driverRouter.post('/register', async (req, res) => {
       return res.status(400).json({ error: 'Please enter a valid mobile number.' });
     }
     const cleanEmail = String(email).trim().toLowerCase();
-    const cleanReg = String(vehicleRegNumber).trim().toUpperCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    const passwordStr = String(password);
+    if (passwordStr.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    }
 
-    const existingProf = await db
-      .select({ id: profiles.id })
-      .from(profiles)
-      .where(or(eq(profiles.email, cleanEmail), eq(profiles.phone, cleanPhone)))
-      .limit(1);
-    if (existingProf.length > 0) {
+    const [byEmailRes, byPhoneRes] = await Promise.all([
+      supabaseAdmin.from('profiles').select('id').eq('email', cleanEmail).limit(1),
+      supabaseAdmin.from('profiles').select('id').eq('phone', cleanPhone).limit(1),
+    ]);
+    if (byEmailRes.error) throw new Error(byEmailRes.error.message);
+    if (byPhoneRes.error) throw new Error(byPhoneRes.error.message);
+    if ((byEmailRes.data && byEmailRes.data.length > 0) || (byPhoneRes.data && byPhoneRes.data.length > 0)) {
       return res.status(409).json({ error: 'A profile with this email or phone already exists.' });
     }
 
-    const existingReg = await db
-      .select({ id: drivers.id })
-      .from(drivers)
-      .where(eq(drivers.vehicleRegNumber, cleanReg))
+    const { data: existingReg, error: exRegErr } = await supabaseAdmin
+      .from('drivers')
+      .select('id')
+      .eq('vehicle_reg_number', cleanReg)
       .limit(1);
-    if (existingReg.length > 0) {
+    if (exRegErr) throw new Error(exRegErr.message);
+    if (existingReg && existingReg.length > 0) {
       return res.status(409).json({ error: 'This vehicle registration number is already registered.' });
     }
 
-    const profilePhotoUrl = saveBase64Image(profilePhotoData, 'driver_profile');
-    const drivingLicenceUrl = saveBase64Image(drivingLicenceData, 'driver_licence');
-    const aadhaarUrl = saveBase64Image(aadhaarData, 'driver_aadhaar');
-    const rcDocumentUrl = saveBase64Image(rcDocumentData, 'driver_rc');
-    const vehiclePhotoUrl = saveBase64Image(vehiclePhotoData, 'driver_vehicle');
-    const passwordHash = hashPassword(String(password));
+    const [
+      profilePhotoUrl,
+      drivingLicenceUrl,
+      aadhaarUrl,
+      rcDocumentUrl,
+      vehiclePhotoUrl,
+    ] = await Promise.all([
+      saveBase64Image(profilePhotoData, 'driver_profile'),
+      saveBase64Image(drivingLicenceData, 'driver_licence'),
+      saveBase64Image(aadhaarData, 'driver_aadhaar'),
+      saveBase64Image(rcDocumentData, 'driver_rc'),
+      saveBase64Image(vehiclePhotoData, 'driver_vehicle'),
+    ]);
+    const passwordHash = hashPassword(passwordStr);
 
-    const created = await db.transaction(async (tx) => {
-      const [profile] = await tx
-        .insert(profiles)
-        .values({
-          role: 'driver',
-          fullName: String(fullName).trim(),
-          phone: cleanPhone,
-          email: cleanEmail,
-          passwordHash,
-          avatarUrl: profilePhotoUrl,
-        })
-        .returning();
-
-      const [driver] = await tx
-        .insert(drivers)
-        .values({
-          profileId: profile.id,
-          evBikeModel: String(evBikeModel).trim(),
-          vehicleRegNumber: cleanReg,
-          approvalStatus: 'pending',
-          isOnline: false,
-        })
-        .returning();
-
-      await tx.insert(driverDocuments).values([
-        { driverId: driver.id, docType: 'profile_photo', fileUrl: profilePhotoUrl },
-        { driverId: driver.id, docType: 'driving_licence', fileUrl: drivingLicenceUrl },
-        { driverId: driver.id, docType: 'aadhaar', fileUrl: aadhaarUrl },
-        { driverId: driver.id, docType: 'rc_document', fileUrl: rcDocumentUrl },
-        { driverId: driver.id, docType: 'vehicle_photo', fileUrl: vehiclePhotoUrl },
-      ]);
-
-      return { profile, driver };
+    // 1. Create Supabase Auth user
+    const { data: authCreated, error: authCreateErr } = await supabaseAdmin.auth.admin.createUser({
+      email: cleanEmail,
+      password: passwordStr,
+      email_confirm: true,
+      user_metadata: {
+        role: 'driver',
+        full_name: trimmedName,
+      },
     });
+    if (authCreateErr || !authCreated?.user) {
+      if (authCreateErr?.message?.toLowerCase().includes('already')) {
+        return res.status(409).json({
+          error: 'An account with this email address already exists in Supabase Auth. Please log in instead.',
+        });
+      }
+      throw new Error(authCreateErr?.message || 'Failed to create Supabase Auth driver account.');
+    }
+    createdAuthUserId = authCreated.user.id;
+
+    // 2. Insert profile -> driver -> driver_documents (5 KYC docs)
+    const { data: profile, error: profErr } = await supabaseAdmin
+      .from('profiles')
+      .insert({
+        auth_user_id: createdAuthUserId,
+        uid: createdAuthUserId,
+        role: 'driver',
+        full_name: trimmedName,
+        phone: cleanPhone,
+        email: cleanEmail,
+        password_hash: passwordHash,
+        avatar_url: profilePhotoUrl,
+      })
+      .select('*')
+      .single();
+    if (profErr || !profile) {
+      throw new Error(profErr?.message || 'Failed to create driver profile.');
+    }
+    createdProfileId = profile.id;
+
+    const { data: driver, error: drvErr } = await supabaseAdmin
+      .from('drivers')
+      .insert({
+        profile_id: profile.id,
+        ev_bike_model: String(evBikeModel).trim(),
+        vehicle_reg_number: cleanReg,
+        approval_status: 'pending',
+        is_online: false,
+      })
+      .select('*')
+      .single();
+    if (drvErr || !driver) {
+      throw new Error(drvErr?.message || 'Failed to create driver record.');
+    }
+
+    const { error: docsErr } = await supabaseAdmin.from('driver_documents').insert([
+      { driver_id: driver.id, doc_type: 'profile_photo', file_url: profilePhotoUrl },
+      { driver_id: driver.id, doc_type: 'driving_licence', file_url: drivingLicenceUrl },
+      { driver_id: driver.id, doc_type: 'aadhaar', file_url: aadhaarUrl },
+      { driver_id: driver.id, doc_type: 'rc_document', file_url: rcDocumentUrl },
+      { driver_id: driver.id, doc_type: 'vehicle_photo', file_url: vehiclePhotoUrl },
+    ]);
+    if (docsErr) throw new Error(docsErr.message);
+
+    const finalAuthId = createdAuthUserId;
+    createdAuthUserId = null;
+    createdProfileId = null;
 
     await createNotification({
       recipientRole: 'admin',
       title: 'New EV Driver Application',
-      body: `${created.profile.fullName} (${created.driver.evBikeModel} · ${created.driver.vehicleRegNumber}) submitted documents for approval.`,
+      body: `${profile.full_name} (${driver.ev_bike_model} · ${driver.vehicle_reg_number}) submitted documents for approval.`,
       eventType: 'driver_registered',
     });
-    broadcastToAdmin('admin:refresh', { reason: 'driver_registered', driverId: created.driver.id });
+    broadcastToAdmin('admin:refresh', { reason: 'driver_registered', driverId: driver.id });
 
-    const token = signSessionToken({
-      profileId: created.profile.id,
-      role: 'driver',
-      email: created.profile.email,
+    // 3. Mint Supabase Auth JWT + refreshToken
+    const authClient = createEphemeralAuthClient();
+    const { data: signInData } = await authClient.auth.signInWithPassword({
+      email: cleanEmail,
+      password: passwordStr,
     });
 
-    const state = await hydrateDriverState(created.driver.id);
-    return res.status(201).json({ token, ...state });
+    const token =
+      signInData?.session?.access_token ||
+      signSessionToken({
+        profileId: profile.id,
+        role: 'driver',
+        email: profile.email,
+      });
+    const refreshToken = signInData?.session?.refresh_token || null;
+
+    const state = await hydrateDriverState(driver.id);
+    return res.status(201).json({ token, refreshToken, authUserId: finalAuthId, ...state });
   } catch (error: any) {
+    if (createdProfileId && supabaseAdmin) {
+      try {
+        await supabaseAdmin.from('profiles').delete().eq('id', createdProfileId);
+      } catch {
+        // ignore rollback cleanup failure
+      }
+    }
+    if (createdAuthUserId && supabaseAdmin) {
+      try {
+        await supabaseAdmin.auth.admin.deleteUser(createdAuthUserId);
+      } catch {
+        // ignore rollback cleanup failure
+      }
+    }
     console.error('Driver register error:', error);
     return res.status(500).json({ error: error.message || 'Driver registration failed.' });
   }
@@ -224,62 +338,111 @@ driverRouter.post('/register', async (req, res) => {
 // POST /api/driver/login
 driverRouter.post('/login', async (req, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const { identifier, password } = req.body || {};
     if (!identifier?.trim() || !password) {
       return res.status(400).json({ error: 'Phone/email and password are required.' });
     }
     const clean = String(identifier).trim();
     const isEmail = clean.includes('@');
+    const passwordStr = String(password);
 
-    const [profile] = await db
-      .select()
-      .from(profiles)
-      .where(
-        and(
-          eq(profiles.role, 'driver'),
-          isEmail ? eq(profiles.email, clean.toLowerCase()) : eq(profiles.phone, clean.replace(/\s+/g, ''))
-        )
-      )
-      .limit(1);
+    let query = supabaseAdmin.from('profiles').select('*').eq('role', 'driver');
+    query = isEmail ? query.eq('email', clean.toLowerCase()) : query.eq('phone', clean.replace(/\s+/g, ''));
 
-    if (!profile || !profile.passwordHash || !verifyPassword(String(password), profile.passwordHash)) {
+    const { data: profile, error: profErr } = await query.maybeSingle();
+    if (profErr) throw new Error(profErr.message);
+    if (!profile) {
       return res.status(401).json({ error: 'Invalid credentials.' });
     }
 
-    const [driver] = await db.select().from(drivers).where(eq(drivers.profileId, profile.id)).limit(1);
-    if (!driver) return res.status(404).json({ error: 'Driver record not found.' });
-
-    const token = signSessionToken({
-      profileId: profile.id,
-      role: 'driver',
+    const authClient = createEphemeralAuthClient();
+    let { data: signInData, error: signInErr } = await authClient.auth.signInWithPassword({
       email: profile.email,
+      password: passwordStr,
     });
 
+    // Legacy scrypt migration fallback -> lazily sync into Supabase Auth
+    if (signInErr || !signInData?.session) {
+      if (!profile.password_hash || !verifyPassword(passwordStr, profile.password_hash)) {
+        return res.status(401).json({ error: 'Invalid credentials.' });
+      }
+      const syncedAuthId = await ensureSupabaseAuthUser({
+        existingAuthUserId: profile.auth_user_id,
+        email: profile.email,
+        password: passwordStr,
+        fullName: profile.full_name,
+        role: 'driver',
+      });
+      if (profile.auth_user_id !== syncedAuthId) {
+        await supabaseAdmin
+          .from('profiles')
+          .update({
+            auth_user_id: syncedAuthId,
+            uid: syncedAuthId,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', profile.id);
+      }
+      const retry = await authClient.auth.signInWithPassword({
+        email: profile.email,
+        password: passwordStr,
+      });
+      signInData = retry.data;
+    }
+
+    const { data: driver, error: drvErr } = await supabaseAdmin
+      .from('drivers')
+      .select('id')
+      .eq('profile_id', profile.id)
+      .maybeSingle();
+    if (drvErr) throw new Error(drvErr.message);
+    if (!driver) return res.status(404).json({ error: 'Driver record not found.' });
+
+    const token =
+      signInData?.session?.access_token ||
+      signSessionToken({
+        profileId: profile.id,
+        role: 'driver',
+        email: profile.email,
+      });
+    const refreshToken = signInData?.session?.refresh_token || null;
+
     const state = await hydrateDriverState(driver.id);
-    return res.json({ token, ...state });
+    return res.json({ token, refreshToken, ...state });
   } catch (error: any) {
     console.error('Driver login error:', error);
-    return res.status(500).json({ error: 'Driver login failed.' });
+    return res.status(500).json({ error: error.message || 'Driver login failed.' });
   }
 });
 
-// POST /api/driver/firebase-login
+// POST /api/driver/firebase-login (Preserved Google Sign-In fallback linked to Supabase PostgreSQL)
 driverRouter.post('/firebase-login', async (req, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const { idToken } = req.body || {};
     if (!idToken) return res.status(400).json({ error: 'Missing idToken' });
     const decoded = await adminAuth.verifyIdToken(idToken);
     const email = (decoded.email || '').toLowerCase();
-    const [profile] = await db
-      .select()
-      .from(profiles)
-      .where(and(eq(profiles.role, 'driver'), eq(profiles.email, email)))
-      .limit(1);
+    const { data: profile, error: profErr } = await supabaseAdmin
+      .from('profiles')
+      .select('*')
+      .eq('role', 'driver')
+      .eq('email', email)
+      .maybeSingle();
+    if (profErr) throw new Error(profErr.message);
 
     if (!profile) {
-      return res.status(404).json({ error: 'No driver account is registered with this Google email. Please register first.' });
+      return res
+        .status(404)
+        .json({ error: 'No driver account is registered with this Google email. Please register first.' });
     }
-    const [driver] = await db.select().from(drivers).where(eq(drivers.profileId, profile.id)).limit(1);
+    const { data: driver, error: drvErr } = await supabaseAdmin
+      .from('drivers')
+      .select('id')
+      .eq('profile_id', profile.id)
+      .maybeSingle();
+    if (drvErr) throw new Error(drvErr.message);
     if (!driver) return res.status(404).json({ error: 'Driver record missing.' });
 
     const token = signSessionToken({ profileId: profile.id, role: 'driver', email: profile.email });
@@ -304,24 +467,32 @@ driverRouter.get('/state', requireAuth('driver'), async (req: AuthedRequest, res
 // POST /api/driver/status
 driverRouter.post('/status', requireAuth('driver'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const driverId = req.auth?.driverId;
     if (!driverId) return res.status(404).json({ error: 'Driver not found.' });
 
-    const [driver] = await db.select().from(drivers).where(eq(drivers.id, driverId)).limit(1);
+    const { data: driver, error: fetchErr } = await supabaseAdmin
+      .from('drivers')
+      .select('*')
+      .eq('id', driverId)
+      .maybeSingle();
+    if (fetchErr) throw new Error(fetchErr.message);
     if (!driver) return res.status(404).json({ error: 'Driver not found.' });
-    if (driver.approvalStatus !== 'approved') {
+    if (driver.approval_status !== 'approved') {
       return res.status(403).json({ error: 'Admin approval is mandatory before going online.' });
     }
 
     const isOnline = Boolean(req.body?.isOnline);
-    const [updated] = await db
-      .update(drivers)
-      .set({ isOnline })
-      .where(eq(drivers.id, driverId))
-      .returning();
+    const { data: updated, error: updErr } = await supabaseAdmin
+      .from('drivers')
+      .update({ is_online: isOnline })
+      .eq('id', driverId)
+      .select('*')
+      .single();
+    if (updErr || !updated) throw new Error(updErr?.message || 'Failed to update status.');
 
     broadcastToAdmin('admin:refresh', { reason: 'driver_status_changed', driverId });
-    return res.json({ driver: updated });
+    return res.json({ driver: mapDriverRow(updated) });
   } catch {
     return res.status(500).json({ error: 'Failed to update driver availability.' });
   }
@@ -330,151 +501,161 @@ driverRouter.post('/status', requireAuth('driver'), async (req: AuthedRequest, r
 // POST /api/driver/bookings/:id/respond
 driverRouter.post('/bookings/:id/respond', requireAuth('driver'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const driverId = req.auth?.driverId;
     if (!driverId) return res.status(404).json({ error: 'Driver not found.' });
 
     const bookingId = Number(req.params.id);
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ error: 'Invalid booking ID.' });
+    }
     const { action, reason } = req.body || {};
     if (action !== 'accept' && action !== 'reject') {
       return res.status(400).json({ error: 'Action must be accept or reject.' });
     }
 
-    const outcome = await db.transaction(async (tx) => {
-      const [booking] = await tx
-        .select()
-        .from(bookings)
-        .where(and(eq(bookings.id, bookingId), eq(bookings.driverId, driverId)))
-        .limit(1);
+    const { data: bookingRow, error: bookErr } = await supabaseAdmin
+      .from('bookings')
+      .select('*')
+      .eq('id', bookingId)
+      .eq('driver_id', driverId)
+      .maybeSingle();
+    if (bookErr) throw new Error(bookErr.message);
+    if (!bookingRow) throw new Error('Assigned booking not found.');
+    if (bookingRow.status !== 'driver_assigned') {
+      throw new Error(`Booking cannot be modified from status ${bookingRow.status}.`);
+    }
 
-      if (!booking) throw new Error('Assigned booking not found.');
-      if (booking.status !== 'driver_assigned') {
-        throw new Error(`Booking cannot be modified from status ${booking.status}.`);
-      }
+    const { data: driverRow, error: drvErr } = await supabaseAdmin
+      .from('drivers')
+      .select('*')
+      .eq('id', driverId)
+      .single();
+    if (drvErr || !driverRow) throw new Error('Driver record not found.');
 
-      const [driverRow] = await tx
-        .select({
-          driver: drivers,
-          profile: profiles,
-        })
-        .from(drivers)
-        .innerJoin(profiles, eq(drivers.profileId, profiles.id))
-        .where(eq(drivers.id, driverId))
-        .limit(1);
+    const { data: driverProf, error: profErr } = await supabaseAdmin
+      .from('profiles')
+      .select('full_name, phone')
+      .eq('id', driverRow.profile_id)
+      .single();
+    if (profErr || !driverProf) throw new Error('Driver profile not found.');
 
-      const [photoDoc] = await tx
-        .select()
-        .from(driverDocuments)
-        .where(and(eq(driverDocuments.driverId, driverId), eq(driverDocuments.docType, 'profile_photo')))
-        .limit(1);
+    const { data: photoDoc } = await supabaseAdmin
+      .from('driver_documents')
+      .select('file_url')
+      .eq('driver_id', driverId)
+      .eq('doc_type', 'profile_photo')
+      .maybeSingle();
 
-      if (action === 'accept') {
-        const [updatedBooking] = await tx
-          .update(bookings)
-          .set({ status: 'driver_accepted' })
-          .where(eq(bookings.id, bookingId))
-          .returning();
+    if (action === 'accept') {
+      const { data: updatedBookingRow, error: updErr } = await supabaseAdmin
+        .from('bookings')
+        .update({ status: 'driver_accepted', rejection_reason: null })
+        .eq('id', bookingId)
+        .eq('status', 'driver_assigned')
+        .select('*')
+        .single();
+      if (updErr || !updatedBookingRow) throw new Error(updErr?.message || 'Failed to accept booking.');
 
-        const otpCode = generateFourDigitOtp();
-        const expiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000);
-        await tx
-          .insert(bookingOtp)
-          .values({
-            bookingId,
-            otpCode,
-            isUsed: false,
-            expiresAt,
-          })
-          .onConflictDoUpdate({
-            target: bookingOtp.bookingId,
-            set: { otpCode, isUsed: false, expiresAt, usedAt: null },
-          });
+      const otpCode = generateFourDigitOtp();
+      const expiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000);
 
-        return { action, booking: updatedBooking, otpCode, expiresAt, driverRow, photoUrl: photoDoc?.fileUrl || null };
-      } else {
-        const [updatedBooking] = await tx
-          .update(bookings)
-          .set({
-            status: 'driver_rejected',
-            driverId: null,
-            rejectionReason: String(reason || 'Driver unavailable').trim(),
-          })
-          .where(eq(bookings.id, bookingId))
-          .returning();
+      // Store ONLY bcrypt hash in booking_otp via service_role RPC (never plaintext OTP in booking_otp)
+      const { error: otpRpcErr } = await supabaseAdmin.rpc('store_booking_otp', {
+        p_booking_id: bookingId,
+        p_otp_code: otpCode,
+        p_expires_at: expiresAt.toISOString(),
+      });
+      if (otpRpcErr) throw new Error(otpRpcErr.message);
 
-        return { action, booking: updatedBooking, driverRow, photoUrl: null };
-      }
-    });
+      const updatedBooking = mapBookingRow(updatedBookingRow);
 
-    if (outcome.action === 'accept') {
       await appendStudentChatMessage({
-        studentId: outcome.booking.studentId,
+        studentId: updatedBooking.studentId,
         senderRole: 'assistant',
         messageType: 'status_card',
-        content: `Driver accepted booking ${outcome.booking.bookingCode}! Ride starting reminder: Please be ready at ${outcome.booking.pickupAddress} at ${outcome.booking.pickupTime}.`,
+        content: `Driver accepted booking ${updatedBooking.bookingCode}! Ride starting reminder: Please be ready at ${updatedBooking.pickupAddress} at ${updatedBooking.pickupTime}.`,
         metadataJson: {
           event: 'driver_accepted',
-          bookingId: outcome.booking.id,
-          bookingCode: outcome.booking.bookingCode,
+          bookingId: updatedBooking.id,
+          bookingCode: updatedBooking.bookingCode,
         },
       });
 
       await appendStudentChatMessage({
-        studentId: outcome.booking.studentId,
+        studentId: updatedBooking.studentId,
         senderRole: 'assistant',
         messageType: 'driver_card',
-        content: `Driver details available for ${outcome.booking.bookingCode}`,
+        content: `Driver details available for ${updatedBooking.bookingCode}`,
         metadataJson: {
           event: 'driver_details',
-          bookingId: outcome.booking.id,
-          bookingCode: outcome.booking.bookingCode,
-          driverName: outcome.driverRow.profile.fullName,
-          driverPhone: outcome.driverRow.profile.phone,
-          evBikeModel: outcome.driverRow.driver.evBikeModel,
-          vehicleRegNumber: outcome.driverRow.driver.vehicleRegNumber,
-          photoUrl: outcome.photoUrl,
+          bookingId: updatedBooking.id,
+          bookingCode: updatedBooking.bookingCode,
+          driverName: driverProf.full_name,
+          driverPhone: driverProf.phone,
+          evBikeModel: driverRow.ev_bike_model,
+          vehicleRegNumber: driverRow.vehicle_reg_number,
+          photoUrl: photoDoc?.file_url || null,
         },
       });
 
       await appendStudentChatMessage({
-        studentId: outcome.booking.studentId,
+        studentId: updatedBooking.studentId,
         senderRole: 'assistant',
         messageType: 'otp_card',
-        content: `OTP generated for booking ${outcome.booking.bookingCode}. Share this single-use code with your EV bike driver to start the ride.`,
+        content: `OTP generated for booking ${updatedBooking.bookingCode}. Share this single-use code with your EV bike driver to start the ride.`,
         metadataJson: {
           event: 'otp_generated',
-          bookingId: outcome.booking.id,
-          bookingCode: outcome.booking.bookingCode,
-          otpCode: outcome.otpCode,
-          expiresAt: outcome.expiresAt!.toISOString(),
+          bookingId: updatedBooking.id,
+          bookingCode: updatedBooking.bookingCode,
+          otpCode,
+          expiresAt: expiresAt.toISOString(),
         },
       });
 
-      broadcastToStudent(outcome.booking.studentId, 'student:refresh', { reason: 'driver_accepted' });
-      broadcastToAdmin('admin:refresh', { reason: 'driver_accepted', bookingId: outcome.booking.id });
+      broadcastToStudent(updatedBooking.studentId, 'student:refresh', { reason: 'driver_accepted' });
+      broadcastToAdmin('admin:refresh', { reason: 'driver_accepted', bookingId: updatedBooking.id });
+
+      return res.json({ booking: updatedBooking });
     } else {
+      const { data: updatedBookingRow, error: rejErr } = await supabaseAdmin
+        .from('bookings')
+        .update({
+          status: 'driver_rejected',
+          driver_id: null,
+          rejection_reason: String(reason || 'Driver unavailable').trim(),
+        })
+        .eq('id', bookingId)
+        .eq('status', 'driver_assigned')
+        .select('*')
+        .single();
+      if (rejErr || !updatedBookingRow) throw new Error(rejErr?.message || 'Failed to reject booking.');
+
+      const updatedBooking = mapBookingRow(updatedBookingRow);
+
       await appendStudentChatMessage({
-        studentId: outcome.booking.studentId,
+        studentId: updatedBooking.studentId,
         senderRole: 'assistant',
         messageType: 'status_card',
-        content: `Your previously assigned driver could not take ${outcome.booking.bookingCode}. Admin is assigning another EV bike driver shortly.`,
+        content: `Your previously assigned driver could not take ${updatedBooking.bookingCode}. Admin is assigning another EV bike driver shortly.`,
         metadataJson: {
           event: 'driver_rejected',
-          bookingId: outcome.booking.id,
-          bookingCode: outcome.booking.bookingCode,
+          bookingId: updatedBooking.id,
+          bookingCode: updatedBooking.bookingCode,
         },
       });
 
       await createNotification({
         recipientRole: 'admin',
-        title: `Driver Rejected Booking ${outcome.booking.bookingCode}`,
+        title: `Driver Rejected Booking ${updatedBooking.bookingCode}`,
         body: 'Please assign another available EV bike driver.',
         eventType: 'driver_rejected',
       });
-      broadcastToStudent(outcome.booking.studentId, 'student:refresh', { reason: 'driver_rejected' });
-      broadcastToAdmin('admin:refresh', { reason: 'driver_rejected', bookingId: outcome.booking.id });
-    }
+      broadcastToStudent(updatedBooking.studentId, 'student:refresh', { reason: 'driver_rejected' });
+      broadcastToAdmin('admin:refresh', { reason: 'driver_rejected', bookingId: updatedBooking.id });
 
-    return res.json({ booking: outcome.booking });
+      return res.json({ booking: updatedBooking });
+    }
   } catch (error: any) {
     console.error('Driver respond error:', error);
     return res.status(400).json({ error: error.message || 'Failed to respond to booking.' });
@@ -484,51 +665,53 @@ driverRouter.post('/bookings/:id/respond', requireAuth('driver'), async (req: Au
 // POST /api/driver/bookings/:id/verify-otp
 driverRouter.post('/bookings/:id/verify-otp', requireAuth('driver'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const driverId = req.auth?.driverId;
     if (!driverId) return res.status(404).json({ error: 'Driver not found.' });
 
     const bookingId = Number(req.params.id);
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ error: 'Invalid booking ID.' });
+    }
     const otpInput = String(req.body?.otp || '').trim();
     if (!/^\d{4}$/.test(otpInput)) {
       return res.status(400).json({ error: 'Enter the 4-digit ride OTP from the student.' });
     }
 
-    const updatedBooking = await db.transaction(async (tx) => {
-      const [booking] = await tx
-        .select()
-        .from(bookings)
-        .where(and(eq(bookings.id, bookingId), eq(bookings.driverId, driverId)))
-        .limit(1);
+    const { data: bookingRow, error: bookErr } = await supabaseAdmin
+      .from('bookings')
+      .select('*')
+      .eq('id', bookingId)
+      .eq('driver_id', driverId)
+      .maybeSingle();
+    if (bookErr) throw new Error(bookErr.message);
+    if (!bookingRow) throw new Error('Booking not found.');
+    if (bookingRow.status !== 'driver_accepted') {
+      throw new Error('Booking must be accepted before starting the ride.');
+    }
 
-      if (!booking) throw new Error('Booking not found.');
-      if (booking.status !== 'driver_accepted') {
-        throw new Error('Booking must be accepted before starting the ride.');
-      }
-
-      const [otpRow] = await tx
-        .select()
-        .from(bookingOtp)
-        .where(eq(bookingOtp.bookingId, bookingId))
-        .limit(1);
-
-      if (!otpRow) throw new Error('No OTP generated for this booking.');
-      if (otpRow.isUsed) throw new Error('This OTP has already been used.');
-      if (otpRow.expiresAt <= new Date()) throw new Error('This OTP has expired.');
-      if (otpRow.otpCode !== otpInput) throw new Error('Incorrect OTP. Please verify with the student.');
-
-      await tx
-        .update(bookingOtp)
-        .set({ isUsed: true, usedAt: new Date() })
-        .where(and(eq(bookingOtp.id, otpRow.id), eq(bookingOtp.isUsed, false)));
-
-      const [started] = await tx
-        .update(bookings)
-        .set({ status: 'ride_started', startedAt: new Date() })
-        .where(eq(bookings.id, bookingId))
-        .returning();
-
-      return started;
+    const { data: otpCheck, error: otpErr } = await supabaseAdmin.rpc('verify_booking_otp_server', {
+      p_booking_id: bookingId,
+      p_otp_input: otpInput,
     });
+    if (otpErr) throw new Error(otpErr.message);
+    if (!otpCheck?.ok) {
+      const msg =
+        typeof otpCheck?.remaining_attempts === 'number'
+          ? `${otpCheck.error} (${otpCheck.remaining_attempts} attempt(s) remaining)`
+          : otpCheck?.error || 'Incorrect OTP. Please verify with the student.';
+      return res.status(400).json({ error: msg });
+    }
+
+    const { data: startedRow, error: startErr } = await supabaseAdmin
+      .from('bookings')
+      .update({ status: 'ride_started', started_at: new Date().toISOString() })
+      .eq('id', bookingId)
+      .select('*')
+      .single();
+    if (startErr || !startedRow) throw new Error(startErr?.message || 'Failed to start ride.');
+
+    const updatedBooking = mapBookingRow(startedRow);
 
     await appendStudentChatMessage({
       studentId: updatedBooking.studentId,
@@ -561,41 +744,54 @@ driverRouter.post('/bookings/:id/verify-otp', requireAuth('driver'), async (req:
 // POST /api/driver/location
 driverRouter.post('/location', requireAuth('driver'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const driverId = req.auth?.driverId;
     if (!driverId) return res.status(404).json({ error: 'Driver not found.' });
 
     const { lat, lng, heading, accuracy, bookingId } = req.body || {};
-    if (typeof lat !== 'number' || typeof lng !== 'number') {
-      return res.status(400).json({ error: 'Valid lat and lng numbers are required.' });
+    if (
+      typeof lat !== 'number' ||
+      !Number.isFinite(lat) ||
+      lat < -90 ||
+      lat > 90 ||
+      typeof lng !== 'number' ||
+      !Number.isFinite(lng) ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      return res.status(400).json({ error: 'Valid lat [-90, 90] and lng [-180, 180] numbers are required.' });
+    }
+    if (typeof accuracy === 'number' && (!Number.isFinite(accuracy) || accuracy < 0)) {
+      return res.status(400).json({ error: 'Location accuracy must be a non-negative number.' });
     }
 
-    let validBooking: typeof bookings.$inferSelect | null = null;
+    let validBooking: ReturnType<typeof mapBookingRow> | null = null;
     if (typeof bookingId === 'number') {
-      const [b] = await db
-        .select()
-        .from(bookings)
-        .where(
-          and(
-            eq(bookings.id, bookingId),
-            eq(bookings.driverId, driverId),
-            eq(bookings.status, 'ride_started')
-          )
-        )
-        .limit(1);
-      validBooking = b || null;
+      const { data: b } = await supabaseAdmin
+        .from('bookings')
+        .select('*')
+        .eq('id', bookingId)
+        .eq('driver_id', driverId)
+        .eq('status', 'ride_started')
+        .maybeSingle();
+      if (b) validBooking = mapBookingRow(b);
     }
 
-    const [loc] = await db
-      .insert(driverLocations)
-      .values({
-        driverId,
-        bookingId: validBooking ? validBooking.id : null,
+    const { data: locRow, error: locErr } = await supabaseAdmin
+      .from('driver_locations')
+      .insert({
+        driver_id: driverId,
+        booking_id: validBooking ? validBooking.id : null,
         lat,
         lng,
-        heading: typeof heading === 'number' ? heading : null,
-        accuracy: typeof accuracy === 'number' ? accuracy : null,
+        heading: typeof heading === 'number' && Number.isFinite(heading) ? heading : null,
+        accuracy: typeof accuracy === 'number' && Number.isFinite(accuracy) ? accuracy : null,
       })
-      .returning();
+      .select('*')
+      .single();
+    if (locErr || !locRow) throw new Error(locErr?.message || 'Failed to record live location.');
+
+    const loc = mapDriverLocationRow(locRow);
 
     if (validBooking) {
       broadcastToStudent(validBooking.studentId, 'driver:location', {
@@ -616,55 +812,70 @@ driverRouter.post('/location', requireAuth('driver'), async (req: AuthedRequest,
 // POST /api/driver/bookings/:id/complete
 driverRouter.post('/bookings/:id/complete', requireAuth('driver'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const driverId = req.auth?.driverId;
     if (!driverId) return res.status(404).json({ error: 'Driver not found.' });
 
     const bookingId = Number(req.params.id);
-    const PAYOUT_INR = 45;
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ error: 'Invalid booking ID.' });
+    }
+    const configuredPayout = Number(await getSetting('ev_bike_base_payout_inr'));
+    const PAYOUT_INR = Number.isFinite(configuredPayout) && configuredPayout > 0 ? configuredPayout : 45;
 
-    const completed = await db.transaction(async (tx) => {
-      const [booking] = await tx
-        .select()
-        .from(bookings)
-        .where(and(eq(bookings.id, bookingId), eq(bookings.driverId, driverId)))
-        .limit(1);
+    const { data: bookingRow, error: bookErr } = await supabaseAdmin
+      .from('bookings')
+      .select('*')
+      .eq('id', bookingId)
+      .eq('driver_id', driverId)
+      .maybeSingle();
+    if (bookErr) throw new Error(bookErr.message);
+    if (!bookingRow) throw new Error('Booking not found.');
+    if (bookingRow.status !== 'ride_started') {
+      throw new Error('Only an active started ride can be completed.');
+    }
 
-      if (!booking) throw new Error('Booking not found.');
-      if (booking.status !== 'ride_started') {
-        throw new Error('Only an active started ride can be completed.');
-      }
+    const { data: updatedBookingRow, error: updErr } = await supabaseAdmin
+      .from('bookings')
+      .update({ status: 'completed', completed_at: new Date().toISOString() })
+      .eq('id', bookingId)
+      .eq('status', 'ride_started')
+      .select('*')
+      .single();
+    if (updErr || !updatedBookingRow) throw new Error(updErr?.message || 'Failed to complete booking.');
 
-      const [updatedBooking] = await tx
-        .update(bookings)
-        .set({ status: 'completed', completedAt: new Date() })
-        .where(eq(bookings.id, bookingId))
-        .returning();
+    const { error: histErr } = await supabaseAdmin.from('ride_history').upsert(
+      {
+        booking_id: updatedBookingRow.id,
+        student_id: updatedBookingRow.student_id,
+        driver_id: driverId,
+        pickup_address: updatedBookingRow.pickup_address,
+        drop_address: updatedBookingRow.drop_address,
+        ride_date: updatedBookingRow.ride_date,
+        pickup_time: updatedBookingRow.pickup_time,
+        fare_covered_by_subscription: true,
+        driver_payout_inr: PAYOUT_INR,
+      },
+      { onConflict: 'booking_id', ignoreDuplicates: true }
+    );
+    if (histErr) throw new Error(histErr.message);
 
-      await tx.insert(rideHistory).values({
-        bookingId: updatedBooking.id,
-        studentId: updatedBooking.studentId,
-        driverId,
-        pickupAddress: updatedBooking.pickupAddress,
-        dropAddress: updatedBooking.dropAddress,
-        rideDate: updatedBooking.rideDate,
-        pickupTime: updatedBooking.pickupTime,
-        fareCoveredBySubscription: true,
-        driverPayoutInr: PAYOUT_INR,
-      });
+    const { data: drv } = await supabaseAdmin
+      .from('drivers')
+      .select('total_rides, total_earnings')
+      .eq('id', driverId)
+      .maybeSingle();
+    if (drv) {
+      await supabaseAdmin
+        .from('drivers')
+        .update({
+          total_rides: (drv.total_rides || 0) + 1,
+          total_earnings: (drv.total_earnings || 0) + PAYOUT_INR,
+        })
+        .eq('id', driverId);
+    }
 
-      const [drv] = await tx.select().from(drivers).where(eq(drivers.id, driverId)).limit(1);
-      if (drv) {
-        await tx
-          .update(drivers)
-          .set({
-            totalRides: drv.totalRides + 1,
-            totalEarnings: drv.totalEarnings + PAYOUT_INR,
-          })
-          .where(eq(drivers.id, driverId));
-      }
-
-      return updatedBooking;
-    });
+    const completed = mapBookingRow(updatedBookingRow);
 
     await appendStudentChatMessage({
       studentId: completed.studentId,

@@ -1,8 +1,21 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import { getSupabaseAdmin, isSupabaseServerConfigured } from './supabase-admin.ts';
 
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function resolveSessionSecret(): string {
+  const configured = (process.env.SESSION_SECRET || process.env.AUTH_SESSION_SECRET || '').trim();
+  if (configured) return configured;
+  const serviceRole = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (serviceRole) {
+    // Isolate an HMAC subkey so serverless lambdas share a stable signing key when SESSION_SECRET is unset
+    return crypto.createHmac('sha256', 'uniqride-session-subkey-v1').update(serviceRole).digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SESSION_SECRET = resolveSessionSecret();
 
 export interface SessionPayload {
   profileId: number;
@@ -72,11 +85,18 @@ export function generateBookingCode(): string {
   return `UQ-${suffix}`;
 }
 
-export const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
+export const UPLOAD_DIR = process.env.VERCEL
+  ? path.resolve(os.tmpdir(), 'uniqride-uploads')
+  : path.resolve(process.cwd(), 'uploads');
 
-export function ensureUploadDir() {
-  if (!fs.existsSync(UPLOAD_DIR)) {
-    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+export function ensureUploadDir(): boolean {
+  try {
+    if (!fs.existsSync(UPLOAD_DIR)) {
+      fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -87,8 +107,35 @@ const ALLOWED_MIME_EXT: Record<string, string> = {
   'image/webp': '.webp',
 };
 
-export function saveBase64Image(dataUri: string, category: string): string {
-  ensureUploadDir();
+const STORAGE_BUCKET = 'uniqride-uploads';
+let bucketReady = false;
+
+async function ensureStorageBucket(): Promise<boolean> {
+  if (bucketReady) return true;
+  const supabaseAdmin = getSupabaseAdmin();
+  if (!supabaseAdmin) return false;
+  try {
+    const { data: existing, error: getErr } = await supabaseAdmin.storage.getBucket(STORAGE_BUCKET);
+    if (!getErr && existing) {
+      bucketReady = true;
+      return true;
+    }
+    const { error: createErr } = await supabaseAdmin.storage.createBucket(STORAGE_BUCKET, {
+      public: true,
+      fileSizeLimit: 8 * 1024 * 1024,
+      allowedMimeTypes: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'],
+    });
+    if (!createErr || /already exists/i.test(createErr.message)) {
+      bucketReady = true;
+      return true;
+    }
+  } catch {
+    // Fall back gracefully
+  }
+  return false;
+}
+
+export async function saveBase64Image(dataUri: string, category: string): Promise<string> {
   const match = dataUri.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
   if (!match) {
     throw new Error('Invalid image format. Only JPEG, PNG, and WebP images are allowed.');
@@ -104,10 +151,42 @@ export function saveBase64Image(dataUri: string, category: string): string {
   }
   const safeCategory = category.replace(/[^a-z0-9_-]/gi, '').slice(0, 24) || 'doc';
   const filename = `${safeCategory}_${crypto.randomUUID()}${ext}`;
-  const resolved = path.resolve(UPLOAD_DIR, filename);
-  if (!resolved.startsWith(UPLOAD_DIR + path.sep)) {
-    throw new Error('Invalid upload path.');
+
+  // 1. Prefer Supabase Storage so uploaded KYC & payment proofs persist across serverless invocations
+  if (isSupabaseServerConfigured()) {
+    const supabaseAdmin = getSupabaseAdmin();
+    if (supabaseAdmin && (await ensureStorageBucket())) {
+      const objectPath = `${safeCategory}/${filename}`;
+      const { error: uploadErr } = await supabaseAdmin.storage
+        .from(STORAGE_BUCKET)
+        .upload(objectPath, buffer, {
+          contentType: mime === 'image/jpg' ? 'image/jpeg' : mime,
+          cacheControl: '3600',
+          upsert: false,
+        });
+      if (!uploadErr) {
+        const { data: publicData } = supabaseAdmin.storage.from(STORAGE_BUCKET).getPublicUrl(objectPath);
+        if (publicData?.publicUrl) {
+          return publicData.publicUrl;
+        }
+      }
+    }
   }
-  fs.writeFileSync(resolved, buffer);
-  return `/api/uploads/${filename}`;
+
+  // 2. Local persistent filesystem fallback when not running in ephemeral Vercel serverless runtime
+  if (!process.env.VERCEL && ensureUploadDir()) {
+    try {
+      const resolved = path.resolve(UPLOAD_DIR, filename);
+      if (!resolved.startsWith(UPLOAD_DIR + path.sep)) {
+        throw new Error('Invalid upload path.');
+      }
+      fs.writeFileSync(resolved, buffer);
+      return `/api/uploads/${filename}`;
+    } catch {
+      // Fall through to validated data URI if disk is read-only
+    }
+  }
+
+  // 3. Serverless read-only fallback: persist validated compressed image directly in PostgreSQL
+  return dataUri;
 }

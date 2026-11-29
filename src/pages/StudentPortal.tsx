@@ -32,6 +32,7 @@ import {
   playNotificationChime,
 } from '../lib/client-utils.ts';
 import { resolveCollegeInput } from '../lib/college-resolver.ts';
+import { signOutSupabase, supabase, syncSupabaseSession } from '../lib/supabase.ts';
 
 interface ChatMessage {
   id: number | string;
@@ -282,7 +283,20 @@ export default function StudentPortal() {
     }
   }, []);
 
-  // WebSocket live connection when authenticated
+  // Keep Student JWT synchronized if Supabase Auth refreshes access token in background
+  useEffect(() => {
+    if (!supabase || !token) return;
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'TOKEN_REFRESHED' && session?.access_token) {
+        setToken(session.access_token);
+      }
+    });
+    return () => {
+      sub.subscription.unsubscribe();
+    };
+  }, [token]);
+
+  // WebSocket live connection when authenticated (with HTTP polling fallback when WS is unavailable, e.g. Vercel serverless)
   useEffect(() => {
     if (!token) {
       setWsConnected(false);
@@ -292,17 +306,26 @@ export default function StudentPortal() {
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let unmounted = false;
+    let hasEverConnected = false;
+    let failedAttempts = 0;
 
     const connect = () => {
       if (unmounted) return;
-      ws = new WebSocket(getWsUrl());
+      try {
+        ws = new WebSocket(getWsUrl());
+      } catch {
+        setWsConnected(false);
+        return;
+      }
       ws.onopen = () => {
+        failedAttempts = 0;
         ws?.send(JSON.stringify({ type: 'auth', token }));
       };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'auth:ok') {
+            hasEverConnected = true;
             setWsConnected(true);
           } else if (msg.type === 'chat:message') {
             const incoming = msg.payload as ChatMessage;
@@ -339,8 +362,9 @@ export default function StudentPortal() {
       };
       ws.onclose = () => {
         setWsConnected(false);
-        if (!unmounted) {
-          reconnectTimer = setTimeout(connect, 2500);
+        failedAttempts += 1;
+        if (!unmounted && (hasEverConnected || failedAttempts < 2)) {
+          reconnectTimer = setTimeout(connect, hasEverConnected ? 2500 : 4000);
         }
       };
     };
@@ -352,6 +376,14 @@ export default function StudentPortal() {
       ws?.close();
     };
   }, [token, refreshStudentState]);
+
+  useEffect(() => {
+    if (!token || wsConnected) return;
+    const pollTimer = setInterval(() => {
+      void refreshStudentState(token);
+    }, 10000);
+    return () => clearInterval(pollTimer);
+  }, [token, wsConnected, refreshStudentState]);
 
   // Append guest assistant message with typing indicator
   const pushGuestAssistant = (content: string, messageType = 'text', metadataJson?: Record<string, unknown>) => {
@@ -478,10 +510,14 @@ export default function StudentPortal() {
     setIsSubmitting(true);
     setErrorBanner(null);
     try {
-      const res = await apiFetch<StudentState & { token: string }>('/api/student/register', {
-        method: 'POST',
-        body: JSON.stringify(draftToSubmit),
-      });
+      const res = await apiFetch<StudentState & { token: string; refreshToken?: string | null }>(
+        '/api/student/register',
+        {
+          method: 'POST',
+          body: JSON.stringify(draftToSubmit),
+        }
+      );
+      void syncSupabaseSession(res.token, res.refreshToken);
       setToken(res.token);
       setStudentState(res);
       if (soundEnabledRef.current) playNotificationChime();
@@ -688,10 +724,14 @@ export default function StudentPortal() {
       pushGuestStudent('••••••••');
       setIsSubmitting(true);
       try {
-        const res = await apiFetch<StudentState & { token: string }>('/api/student/login', {
-          method: 'POST',
-          body: JSON.stringify({ identifier: loginDraft.identifier, password: val }),
-        });
+        const res = await apiFetch<StudentState & { token: string; refreshToken?: string | null }>(
+          '/api/student/login',
+          {
+            method: 'POST',
+            body: JSON.stringify({ identifier: loginDraft.identifier, password: val }),
+          }
+        );
+        void syncSupabaseSession(res.token, res.refreshToken);
         setToken(res.token);
         setStudentState(res);
         if (soundEnabledRef.current) playNotificationChime();
@@ -1050,6 +1090,7 @@ export default function StudentPortal() {
   };
 
   const handleLogout = () => {
+    void signOutSupabase();
     setToken(null);
     setStudentState(null);
     setActivePanel('none');

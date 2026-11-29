@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, compressImageFile, getWsUrl } from '../lib/client-utils.ts';
 import { auth, googleAuthProvider } from '../lib/firebase.ts';
+import { signOutSupabase, supabase, syncSupabaseSession } from '../lib/supabase.ts';
 
 interface DriverState {
   driver: {
@@ -96,19 +97,62 @@ export default function DriverPortal() {
     }
   }, []);
 
-  // WebSocket live booking notifications
+  // Keep Driver JWT synchronized if Supabase Auth refreshes access token in background
+  useEffect(() => {
+    if (!supabase || !token) return;
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'TOKEN_REFRESHED' && session?.access_token) {
+        setToken(session.access_token);
+      }
+    });
+    return () => {
+      sub.subscription.unsubscribe();
+    };
+  }, [token]);
+
+  // WebSocket live booking notifications (with polling fallback on serverless)
   useEffect(() => {
     if (!token) return;
     let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
     let unmounted = false;
+    let hasEverConnected = false;
+    let failedAttempts = 0;
+
+    const startPolling = () => {
+      if (pollTimer) return;
+      pollTimer = setInterval(() => {
+        void refreshState(token);
+      }, 12000);
+    };
+
+    const stopPolling = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
     const connect = () => {
       if (unmounted) return;
-      ws = new WebSocket(getWsUrl());
-      ws.onopen = () => ws?.send(JSON.stringify({ type: 'auth', token }));
+      try {
+        ws = new WebSocket(getWsUrl());
+      } catch {
+        startPolling();
+        return;
+      }
+      ws.onopen = () => {
+        failedAttempts = 0;
+        ws?.send(JSON.stringify({ type: 'auth', token }));
+      };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === 'driver:booking_assigned' || msg.type === 'driver:refresh') {
+          if (msg.type === 'auth:ok') {
+            hasEverConnected = true;
+            stopPolling();
+          } else if (msg.type === 'driver:booking_assigned' || msg.type === 'driver:refresh') {
             void refreshState(token);
           }
         } catch {
@@ -116,12 +160,19 @@ export default function DriverPortal() {
         }
       };
       ws.onclose = () => {
-        if (!unmounted) setTimeout(connect, 3000);
+        failedAttempts += 1;
+        startPolling();
+        if (!unmounted && (hasEverConnected || failedAttempts < 2)) {
+          reconnectTimer = setTimeout(connect, hasEverConnected ? 3000 : 4000);
+        }
       };
     };
+    startPolling();
     connect();
     return () => {
       unmounted = true;
+      stopPolling();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
   }, [token, refreshState]);
@@ -185,10 +236,14 @@ export default function DriverPortal() {
     setErrorMsg(null);
     setLoading(true);
     try {
-      const res = await apiFetch<DriverState & { token: string }>('/api/driver/login', {
-        method: 'POST',
-        body: JSON.stringify({ identifier: loginId, password: loginPass }),
-      });
+      const res = await apiFetch<DriverState & { token: string; refreshToken?: string | null }>(
+        '/api/driver/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({ identifier: loginId, password: loginPass }),
+        }
+      );
+      void syncSupabaseSession(res.token, res.refreshToken);
       setToken(res.token);
       setState(res);
     } catch (err: unknown) {
@@ -239,10 +294,14 @@ export default function DriverPortal() {
     setErrorMsg(null);
     setLoading(true);
     try {
-      const res = await apiFetch<DriverState & { token: string }>('/api/driver/register', {
-        method: 'POST',
-        body: JSON.stringify(regForm),
-      });
+      const res = await apiFetch<DriverState & { token: string; refreshToken?: string | null }>(
+        '/api/driver/register',
+        {
+          method: 'POST',
+          body: JSON.stringify(regForm),
+        }
+      );
+      void syncSupabaseSession(res.token, res.refreshToken);
       setToken(res.token);
       setState(res);
     } catch (err: unknown) {
@@ -334,13 +393,6 @@ export default function DriverPortal() {
               </div>
             </div>
             <div className="flex bg-slate-100 p-1 rounded-xl text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => setMode('login')}
-                className={`px-3 py-1.5 rounded-lg ${mode === 'login' ? 'bg-white shadow-sm text-emerald-950' : 'text-slate-600'}`}
-              >
-                Login
-              </button>
               <button
                 type="button"
                 onClick={() => setMode('register')}
@@ -527,6 +579,7 @@ export default function DriverPortal() {
           <button
             type="button"
             onClick={() => {
+              void signOutSupabase();
               setToken(null);
               setState(null);
             }}

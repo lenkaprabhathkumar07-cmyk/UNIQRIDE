@@ -19,6 +19,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch, compressImageFile, getWsUrl } from '../lib/client-utils.ts';
+import { signOutSupabase } from '../lib/supabase.ts';
 import type { AdminSession } from './AdminLoginPage.tsx';
 
 interface AdminDashboardData {
@@ -218,19 +219,49 @@ export default function AdminPortal({ session, onLogout }: AdminPortalProps) {
     void fetchDashboard(token);
   }, [token, fetchDashboard]);
 
-  // WebSocket live updates for Admin
+  // WebSocket live updates for Admin (with polling fallback on serverless)
   useEffect(() => {
     if (!token) return;
     let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
     let unmounted = false;
+    let hasEverConnected = false;
+    let failedAttempts = 0;
+
+    const startPolling = () => {
+      if (pollTimer) return;
+      pollTimer = setInterval(() => {
+        void fetchDashboard(token);
+      }, 15000);
+    };
+
+    const stopPolling = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
     const connect = () => {
       if (unmounted) return;
-      ws = new WebSocket(getWsUrl());
-      ws.onopen = () => ws?.send(JSON.stringify({ type: 'auth', token }));
+      try {
+        ws = new WebSocket(getWsUrl());
+      } catch {
+        startPolling();
+        return;
+      }
+      ws.onopen = () => {
+        failedAttempts = 0;
+        ws?.send(JSON.stringify({ type: 'auth', token }));
+      };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === 'admin:refresh' || msg.type === 'admin:sos') {
+          if (msg.type === 'auth:ok') {
+            hasEverConnected = true;
+            stopPolling();
+          } else if (msg.type === 'admin:refresh' || msg.type === 'admin:sos') {
             void fetchDashboard(token);
           }
         } catch {
@@ -238,12 +269,19 @@ export default function AdminPortal({ session, onLogout }: AdminPortalProps) {
         }
       };
       ws.onclose = () => {
-        if (!unmounted) setTimeout(connect, 3000);
+        failedAttempts += 1;
+        startPolling();
+        if (!unmounted && (hasEverConnected || failedAttempts < 2)) {
+          reconnectTimer = setTimeout(connect, hasEverConnected ? 3000 : 4000);
+        }
       };
     };
+    startPolling();
     connect();
     return () => {
       unmounted = true;
+      stopPolling();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
   }, [token, fetchDashboard]);
@@ -256,6 +294,7 @@ export default function AdminPortal({ session, onLogout }: AdminPortalProps) {
     } catch {
       // Always clear local session even if token already expired
     } finally {
+      void signOutSupabase();
       setData(null);
       setShowOwnerModal(false);
       setActionMsg(null);

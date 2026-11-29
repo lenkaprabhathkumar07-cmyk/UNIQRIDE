@@ -1,10 +1,8 @@
 import type { Server as HttpServer } from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { eq } from 'drizzle-orm';
-import { db } from '../db/index.ts';
-import { adminCredentials, drivers, profiles, students } from '../db/schema.ts';
 import { verifySessionToken } from '../lib/auth-utils.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
+import { getSupabaseAdmin } from '../lib/supabase-admin.ts';
 
 interface AuthenticatedClient {
   ws: WebSocket;
@@ -32,18 +30,25 @@ export function setupWebSocketServer(httpServer: HttpServer) {
       try {
         const msg = JSON.parse(raw.toString());
         if (msg?.type === 'auth' && typeof msg.token === 'string') {
+          const supabaseAdmin = getSupabaseAdmin();
+          if (!supabaseAdmin) {
+            ws.send(JSON.stringify({ type: 'auth:error', error: 'Supabase not configured' }));
+            return;
+          }
+
           let profileId: number | null = null;
           let role: 'student' | 'driver' | 'admin' | null = null;
 
+          // 1. Server-signed HMAC session token (required for Admin)
           const session = verifySessionToken(msg.token);
           if (session) {
             if (session.role === 'admin') {
-              const [cred] = await db
-                .select()
-                .from(adminCredentials)
-                .where(eq(adminCredentials.profileId, session.profileId))
-                .limit(1);
-              if (cred && typeof session.tokenVersion === 'number' && session.tokenVersion === cred.tokenVersion) {
+              const { data: cred } = await supabaseAdmin
+                .from('admin_credentials')
+                .select('token_version')
+                .eq('profile_id', session.profileId)
+                .maybeSingle();
+              if (cred && typeof session.tokenVersion === 'number' && session.tokenVersion === cred.token_version) {
                 profileId = session.profileId;
                 role = 'admin';
               }
@@ -52,21 +57,53 @@ export function setupWebSocketServer(httpServer: HttpServer) {
               role = session.role;
             }
           } else {
+            // 2. Supabase Auth JWT (Student / Driver)
             try {
-              const decoded = await adminAuth.verifyIdToken(msg.token);
-              if (decoded.email) {
-                const [prof] = await db
-                  .select()
-                  .from(profiles)
-                  .where(eq(profiles.email, decoded.email.toLowerCase()))
-                  .limit(1);
+              const { data: userData, error: userErr } = await supabaseAdmin.auth.getUser(msg.token);
+              if (!userErr && userData?.user) {
+                const email = (userData.user.email || '').trim().toLowerCase();
+                let { data: prof } = await supabaseAdmin
+                  .from('profiles')
+                  .select('id, role')
+                  .eq('auth_user_id', userData.user.id)
+                  .maybeSingle();
+
+                if (!prof && email) {
+                  const { data: byEmail } = await supabaseAdmin
+                    .from('profiles')
+                    .select('id, role')
+                    .eq('email', email)
+                    .maybeSingle();
+                  prof = byEmail;
+                }
+
                 if (prof && prof.role !== 'admin') {
                   profileId = prof.id;
                   role = prof.role as 'student' | 'driver';
                 }
               }
             } catch {
-              // ignore invalid firebase token
+              // ignore and try Firebase fallback
+            }
+
+            // 3. Firebase ID token fallback (Student / Driver)
+            if (!profileId) {
+              try {
+                const decoded = await adminAuth.verifyIdToken(msg.token);
+                if (decoded.email) {
+                  const { data: prof } = await supabaseAdmin
+                    .from('profiles')
+                    .select('id, role')
+                    .eq('email', decoded.email.toLowerCase())
+                    .maybeSingle();
+                  if (prof && prof.role !== 'admin') {
+                    profileId = prof.id;
+                    role = prof.role as 'student' | 'driver';
+                  }
+                }
+              } catch {
+                // ignore invalid firebase token
+              }
             }
           }
 
@@ -83,18 +120,18 @@ export function setupWebSocketServer(httpServer: HttpServer) {
           let driverId: number | undefined;
 
           if (role === 'student') {
-            const [st] = await db
-              .select({ id: students.id })
-              .from(students)
-              .where(eq(students.profileId, profileId))
-              .limit(1);
+            const { data: st } = await supabaseAdmin
+              .from('students')
+              .select('id')
+              .eq('profile_id', profileId)
+              .maybeSingle();
             studentId = st?.id;
           } else if (role === 'driver') {
-            const [dr] = await db
-              .select({ id: drivers.id })
-              .from(drivers)
-              .where(eq(drivers.profileId, profileId))
-              .limit(1);
+            const { data: dr } = await supabaseAdmin
+              .from('drivers')
+              .select('id')
+              .eq('profile_id', profileId)
+              .maybeSingle();
             driverId = dr?.id;
           }
 

@@ -1,21 +1,5 @@
 import crypto from 'crypto';
 import { Router } from 'express';
-import { and, desc, eq, sql } from 'drizzle-orm';
-import { db } from '../db/index.ts';
-import {
-  adminCredentials,
-  bookings,
-  cancellationRequests,
-  driverDocuments,
-  drivers,
-  notifications,
-  passwordResetRequests,
-  payments,
-  profiles,
-  sosAlerts,
-  students,
-  subscriptions,
-} from '../db/schema.ts';
 import {
   hashPassword,
   saveBase64Image,
@@ -24,12 +8,24 @@ import {
   verifySessionToken,
 } from '../lib/auth-utils.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
+import { createEphemeralAuthClient, requireSupabaseAdmin } from '../lib/supabase-admin.ts';
 import {
   appendStudentChatMessage,
   AuthedRequest,
   createNotification,
+  ensureSupabaseAuthUser,
+  findAuthUserIdByEmail,
   getAllowedAdminEmails,
   getPublicSettings,
+  mapBookingRow,
+  mapCancellationRow,
+  mapDriverDocumentRow,
+  mapDriverRow,
+  mapNotificationRow,
+  mapPaymentRow,
+  mapSosAlertRow,
+  mapStudentRow,
+  mapSubscriptionRow,
   requireAuth,
   setSetting,
 } from './helpers.ts';
@@ -78,24 +74,32 @@ function timingSafeStringMatch(a: string, b: string): boolean {
 // GET /api/admin/auth-status
 adminRouter.get('/auth-status', async (_req, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const envSecrets = getEnvAdminSecrets();
-    const existingCreds = await db.select({ id: adminCredentials.id }).from(adminCredentials).limit(1);
-    const hasConfiguredAdmin = Boolean(envSecrets) || existingCreds.length > 0;
+    const { data: existingCreds, error } = await supabaseAdmin
+      .from('admin_credentials')
+      .select('id')
+      .limit(1);
+    if (error) throw new Error(error.message);
+    const hasConfiguredAdmin = Boolean(envSecrets) || (existingCreds && existingCreds.length > 0);
     return res.json({
       needsOwnerSetup: !hasConfiguredAdmin,
       hasEnvCredentials: Boolean(envSecrets),
     });
-  } catch {
-    return res.status(500).json({ error: 'Failed to check admin auth status.' });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to check admin auth status.' });
   }
 });
 
 // POST /api/admin/owner-setup (One-time setup strictly for authorized system owner when unconfigured)
 adminRouter.post('/owner-setup', async (req, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (isAdminIpRateLimited(clientIp, 10)) {
-      return res.status(429).json({ error: 'Too many setup attempts. Please wait 15 minutes and try again.' });
+      return res
+        .status(429)
+        .json({ error: 'Too many setup attempts. Please wait 15 minutes and try again.' });
     }
 
     if (getEnvAdminSecrets()) {
@@ -128,70 +132,68 @@ adminRouter.post('/owner-setup', async (req, res) => {
       return res.status(400).json({ error: 'Security PIN must be exactly 4 numeric digits.' });
     }
 
-    const passwordHash = hashPassword(passwordStr);
-    const pinHash = hashPassword(pinStr);
+    const { data: existingCreds, error: credCheckErr } = await supabaseAdmin
+      .from('admin_credentials')
+      .select('id')
+      .limit(1);
+    if (credCheckErr) throw new Error(credCheckErr.message);
+    if (existingCreds && existingCreds.length > 0) {
+      return res
+        .status(403)
+        .json({ error: 'Admin account is already initialized. Public signup is disabled.' });
+    }
+
+    const { data: existingProfile, error: profCheckErr } = await supabaseAdmin
+      .from('profiles')
+      .select('id, auth_user_id, role')
+      .eq('email', cleanEmail)
+      .maybeSingle();
+    if (profCheckErr) throw new Error(profCheckErr.message);
+    if (existingProfile && existingProfile.role !== 'admin') {
+      return res
+        .status(409)
+        .json({ error: 'This email is already registered under a non-admin role.' });
+    }
+
     const displayName = String(fullName || 'UNIQRIDE System Owner').trim() || 'UNIQRIDE System Owner';
-
-    const created = await db.transaction(async (tx) => {
-      const existingCreds = await tx.select({ id: adminCredentials.id }).from(adminCredentials).limit(1);
-      if (existingCreds.length > 0) {
-        return { ok: false as const, status: 403, error: 'Admin account is already initialized. Public signup is disabled.' };
-      }
-
-      const [existingProfile] = await tx
-        .select()
-        .from(profiles)
-        .where(eq(profiles.email, cleanEmail))
-        .limit(1);
-
-      if (existingProfile && existingProfile.role !== 'admin') {
-        return { ok: false as const, status: 409, error: 'This email is already registered under a non-admin role.' };
-      }
-
-      const profile = existingProfile
-        ? (
-            await tx
-              .update(profiles)
-              .set({ passwordHash, fullName: displayName, updatedAt: new Date() })
-              .where(eq(profiles.id, existingProfile.id))
-              .returning()
-          )[0]
-        : (
-            await tx
-              .insert(profiles)
-              .values({
-                role: 'admin',
-                fullName: displayName,
-                email: cleanEmail,
-                passwordHash,
-              })
-              .returning()
-          )[0];
-
-      const [cred] = await tx
-        .insert(adminCredentials)
-        .values({
-          profileId: profile.id,
-          pinHash,
-          isOwner: true,
-          tokenVersion: 1,
-        })
-        .returning();
-
-      return { ok: true as const, profile, cred };
+    const authUserId = await ensureSupabaseAuthUser({
+      existingAuthUserId: existingProfile?.auth_user_id,
+      email: cleanEmail,
+      password: passwordStr,
+      fullName: displayName,
+      role: 'admin',
     });
 
-    if (!created.ok) {
-      return res.status(created.status).json({ error: created.error });
-    }
+    const { data: provisionRes, error: provErr } = await supabaseAdmin.rpc('provision_admin_account', {
+      p_auth_user_id: authUserId,
+      p_full_name: displayName,
+      p_email: cleanEmail,
+      p_phone: null,
+      p_pin: pinStr,
+      p_is_owner: true,
+      p_created_by_profile_id: null,
+    });
+    if (provErr) throw new Error(provErr.message);
+
+    const profileId = Number(provisionRes?.profile_id);
+    await supabaseAdmin
+      .from('profiles')
+      .update({ password_hash: hashPassword(passwordStr), updated_at: new Date().toISOString() })
+      .eq('id', profileId);
+
+    const { data: cred } = await supabaseAdmin
+      .from('admin_credentials')
+      .select('is_owner, token_version')
+      .eq('profile_id', profileId)
+      .single();
 
     clearAdminIpFailures(clientIp);
     const token = signSessionToken(
       {
-        profileId: created.profile.id,
+        profileId,
         role: 'admin',
-        email: created.profile.email,
-        tokenVersion: created.cred.tokenVersion,
+        email: cleanEmail,
+        tokenVersion: cred?.token_version ?? 1,
       },
       ADMIN_SESSION_TTL_SECONDS
     );
@@ -199,20 +201,21 @@ adminRouter.post('/owner-setup', async (req, res) => {
     return res.status(201).json({
       token,
       admin: {
-        email: created.profile.email,
-        fullName: created.profile.fullName,
-        isOwner: created.cred.isOwner,
+        email: cleanEmail,
+        fullName: displayName,
+        isOwner: Boolean(cred?.is_owner ?? true),
       },
     });
   } catch (error: any) {
     console.error('Owner setup error:', error);
-    return res.status(500).json({ error: 'Failed to initialize Admin account.' });
+    return res.status(500).json({ error: error.message || 'Failed to initialize Admin account.' });
   }
 });
 
 // POST /api/admin/login (Requires Admin Email + Admin Password + 4-digit Security PIN)
 adminRouter.post('/login', async (req, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (isAdminIpRateLimited(clientIp)) {
       return res.status(429).json({
@@ -235,105 +238,148 @@ adminRouter.post('/login', async (req, res) => {
     const envSecrets = getEnvAdminSecrets();
     const allowedOwners = getAllowedAdminEmails();
 
-    let [adminRow] = await db
-      .select({
-        profile: profiles,
-        cred: adminCredentials,
-      })
-      .from(profiles)
-      .innerJoin(adminCredentials, eq(adminCredentials.profileId, profiles.id))
-      .where(and(eq(profiles.role, 'admin'), eq(profiles.email, cleanEmail)))
-      .limit(1);
+    let { data: profile, error: profErr } = await supabaseAdmin
+      .from('profiles')
+      .select('*')
+      .eq('role', 'admin')
+      .eq('email', cleanEmail)
+      .maybeSingle();
+    if (profErr) throw new Error(profErr.message);
 
-    // If environment owner secrets are configured and DB row doesn't exist yet for an allowed owner email,
-    // bootstrap its DB tracking row (hashed PIN/password) so lockout & tokenVersion revocation still apply.
-    if (!adminRow && envSecrets && allowedOwners.includes(cleanEmail)) {
-      const bootstrapped = await db.transaction(async (tx) => {
-        const [existingProf] = await tx
-          .select()
-          .from(profiles)
-          .where(eq(profiles.email, cleanEmail))
-          .limit(1);
-        if (existingProf && existingProf.role !== 'admin') return null;
-
-        const prof =
-          existingProf ||
-          (
-            await tx
-              .insert(profiles)
-              .values({
-                role: 'admin',
-                fullName: 'UNIQRIDE System Owner',
-                email: cleanEmail,
-                passwordHash: hashPassword(envSecrets.password),
-              })
-              .returning()
-          )[0];
-
-        const [existingCred] = await tx
-          .select()
-          .from(adminCredentials)
-          .where(eq(adminCredentials.profileId, prof.id))
-          .limit(1);
-
-        const cred =
-          existingCred ||
-          (
-            await tx
-              .insert(adminCredentials)
-              .values({
-                profileId: prof.id,
-                pinHash: hashPassword(envSecrets.pin),
-                isOwner: true,
-                tokenVersion: 1,
-              })
-              .returning()
-          )[0];
-
-        return { profile: prof, cred };
-      });
-      if (bootstrapped) adminRow = bootstrapped;
+    let cred: any = null;
+    if (profile) {
+      const { data: credRow, error: credErr } = await supabaseAdmin
+        .from('admin_credentials')
+        .select('*')
+        .eq('profile_id', profile.id)
+        .maybeSingle();
+      if (credErr) throw new Error(credErr.message);
+      cred = credRow;
     }
 
-    if (!adminRow) {
+    // Bootstrap Supabase DB tracking row for env-configured owner email if not created yet
+    if ((!profile || !cred) && envSecrets && allowedOwners.includes(cleanEmail)) {
+      const { data: anyProf } = await supabaseAdmin
+        .from('profiles')
+        .select('id, role, auth_user_id')
+        .eq('email', cleanEmail)
+        .maybeSingle();
+
+      if (!anyProf || anyProf.role === 'admin') {
+        const authUserId = await ensureSupabaseAuthUser({
+          existingAuthUserId: anyProf?.auth_user_id,
+          email: cleanEmail,
+          password: envSecrets.password,
+          fullName: 'UNIQRIDE System Owner',
+          role: 'admin',
+        });
+
+        const { data: existingOwner } = await supabaseAdmin
+          .from('admin_credentials')
+          .select('profile_id')
+          .eq('is_owner', true)
+          .limit(1)
+          .maybeSingle();
+
+        const { data: provRes, error: provErr } = await supabaseAdmin.rpc('provision_admin_account', {
+          p_auth_user_id: authUserId,
+          p_full_name: 'UNIQRIDE System Owner',
+          p_email: cleanEmail,
+          p_phone: null,
+          p_pin: envSecrets.pin,
+          p_is_owner: !existingOwner,
+          p_created_by_profile_id: existingOwner?.profile_id ?? null,
+        });
+        if (!provErr && provRes?.profile_id) {
+          await supabaseAdmin
+            .from('profiles')
+            .update({
+              password_hash: hashPassword(envSecrets.password),
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', provRes.profile_id);
+
+          const { data: p2 } = await supabaseAdmin
+            .from('profiles')
+            .select('*')
+            .eq('id', provRes.profile_id)
+            .single();
+          const { data: c2 } = await supabaseAdmin
+            .from('admin_credentials')
+            .select('*')
+            .eq('profile_id', provRes.profile_id)
+            .single();
+          profile = p2;
+          cred = c2;
+        }
+      }
+    }
+
+    if (!profile || !cred) {
       recordAdminIpFailure(clientIp);
       return res.status(401).json({ error: 'Invalid Admin email, password, or security PIN.' });
     }
 
     // Check temporary account lockout
-    if (adminRow.cred.lockedUntil && adminRow.cred.lockedUntil > new Date()) {
-      const minutesLeft = Math.max(1, Math.ceil((adminRow.cred.lockedUntil.getTime() - Date.now()) / 60000));
+    if (cred.locked_until && new Date(cred.locked_until) > new Date()) {
+      const minutesLeft = Math.max(
+        1,
+        Math.ceil((new Date(cred.locked_until).getTime() - Date.now()) / 60000)
+      );
       return res.status(429).json({
         error: `Admin login is temporarily locked after repeated failed attempts. Try again in ${minutesLeft} minute(s).`,
-        lockedUntil: adminRow.cred.lockedUntil,
+        lockedUntil: cred.locked_until,
       });
     }
 
     const useEnvMatch = Boolean(envSecrets && allowedOwners.includes(cleanEmail));
-    const passwordValid = useEnvMatch
-      ? timingSafeStringMatch(passwordStr, envSecrets!.password)
-      : Boolean(adminRow.profile.passwordHash && verifyPassword(passwordStr, adminRow.profile.passwordHash));
-    const pinValid = useEnvMatch
-      ? timingSafeStringMatch(pinStr, envSecrets!.pin)
-      : verifyPassword(pinStr, adminRow.cred.pinHash);
+    let passwordValid = false;
+
+    if (useEnvMatch) {
+      passwordValid = timingSafeStringMatch(passwordStr, envSecrets!.password);
+    } else {
+      const authClient = createEphemeralAuthClient();
+      const { data: signInData, error: signInErr } = await authClient.auth.signInWithPassword({
+        email: cleanEmail,
+        password: passwordStr,
+      });
+      if (!signInErr && signInData?.session) {
+        passwordValid = true;
+      } else if (profile.password_hash && verifyPassword(passwordStr, profile.password_hash)) {
+        passwordValid = true;
+      }
+    }
+
+    let pinValid = false;
+    if (useEnvMatch) {
+      pinValid = timingSafeStringMatch(pinStr, envSecrets!.pin);
+    } else {
+      const { data: rpcPinValid, error: pinRpcErr } = await supabaseAdmin.rpc('verify_admin_pin', {
+        p_profile_id: profile.id,
+        p_pin: pinStr,
+      });
+      if (!pinRpcErr && rpcPinValid === true) {
+        pinValid = true;
+      } else if (typeof cred.pin_hash === 'string' && !cred.pin_hash.startsWith('$2')) {
+        pinValid = verifyPassword(pinStr, cred.pin_hash);
+      }
+    }
 
     if (!passwordValid || !pinValid) {
       recordAdminIpFailure(clientIp);
-      const nextAttempts =
-        adminRow.cred.lockedUntil && adminRow.cred.lockedUntil <= new Date()
-          ? 1
-          : adminRow.cred.failedAttempts + 1;
+      const expiredLock = cred.locked_until && new Date(cred.locked_until) <= new Date();
+      const nextAttempts = expiredLock ? 1 : (cred.failed_attempts || 0) + 1;
       const shouldLock = nextAttempts >= ADMIN_MAX_FAILED_ATTEMPTS;
-      const lockUntil = shouldLock ? new Date(Date.now() + ADMIN_LOCKOUT_MS) : null;
+      const lockUntil = shouldLock ? new Date(Date.now() + ADMIN_LOCKOUT_MS).toISOString() : null;
 
-      await db
-        .update(adminCredentials)
-        .set({
-          failedAttempts: nextAttempts,
-          lockedUntil: lockUntil,
-          updatedAt: new Date(),
+      await supabaseAdmin
+        .from('admin_credentials')
+        .update({
+          failed_attempts: nextAttempts,
+          locked_until: lockUntil,
+          updated_at: new Date().toISOString(),
         })
-        .where(eq(adminCredentials.id, adminRow.cred.id));
+        .eq('id', cred.id);
 
       if (shouldLock) {
         return res.status(429).json({
@@ -348,23 +394,46 @@ adminRouter.post('/login', async (req, res) => {
       });
     }
 
-    // Successful 3-factor login: reset failure counters
+    // Ensure Supabase Auth account is provisioned server-side without issuing a browser localStorage JWT
+    try {
+      const syncedAuthId = await ensureSupabaseAuthUser({
+        existingAuthUserId: profile.auth_user_id,
+        email: cleanEmail,
+        password: passwordStr,
+        fullName: profile.full_name,
+        role: 'admin',
+      });
+      if (profile.auth_user_id !== syncedAuthId) {
+        await supabaseAdmin
+          .from('profiles')
+          .update({
+            auth_user_id: syncedAuthId,
+            uid: syncedAuthId,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', profile.id);
+      }
+    } catch {
+      // Admin still receives server-signed 3-credential HMAC session token
+    }
+
+    // Successful 3-credential login: reset failure counters
     clearAdminIpFailures(clientIp);
-    await db
-      .update(adminCredentials)
-      .set({
-        failedAttempts: 0,
-        lockedUntil: null,
-        updatedAt: new Date(),
+    await supabaseAdmin
+      .from('admin_credentials')
+      .update({
+        failed_attempts: 0,
+        locked_until: null,
+        updated_at: new Date().toISOString(),
       })
-      .where(eq(adminCredentials.id, adminRow.cred.id));
+      .eq('id', cred.id);
 
     const token = signSessionToken(
       {
-        profileId: adminRow.profile.id,
+        profileId: profile.id,
         role: 'admin',
-        email: adminRow.profile.email,
-        tokenVersion: adminRow.cred.tokenVersion,
+        email: profile.email,
+        tokenVersion: cred.token_version,
       },
       ADMIN_SESSION_TTL_SECONDS
     );
@@ -372,28 +441,36 @@ adminRouter.post('/login', async (req, res) => {
     return res.json({
       token,
       admin: {
-        email: adminRow.profile.email,
-        fullName: adminRow.profile.fullName,
-        isOwner: adminRow.cred.isOwner,
+        email: profile.email,
+        fullName: profile.full_name,
+        isOwner: Boolean(cred.is_owner),
       },
     });
   } catch (error: any) {
     console.error('Admin login error:', error);
-    return res.status(500).json({ error: 'Admin login failed.' });
+    return res.status(500).json({ error: error.message || 'Admin login failed.' });
   }
 });
 
 // POST /api/admin/logout (Revokes active Admin session token on server)
 adminRouter.post('/logout', requireAuth('admin'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     if (req.auth?.profileId) {
-      await db
-        .update(adminCredentials)
-        .set({
-          tokenVersion: sql`${adminCredentials.tokenVersion} + 1`,
-          updatedAt: new Date(),
-        })
-        .where(eq(adminCredentials.profileId, req.auth.profileId));
+      const { data: cred } = await supabaseAdmin
+        .from('admin_credentials')
+        .select('token_version')
+        .eq('profile_id', req.auth.profileId)
+        .maybeSingle();
+      if (cred) {
+        await supabaseAdmin
+          .from('admin_credentials')
+          .update({
+            token_version: (cred.token_version || 1) + 1,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('profile_id', req.auth.profileId);
+      }
     }
     return res.json({ ok: true });
   } catch (error: any) {
@@ -405,6 +482,7 @@ adminRouter.post('/logout', requireAuth('admin'), async (req: AuthedRequest, res
 // POST /api/admin/owner/create-admin (Authorized system owner only)
 adminRouter.post('/owner/create-admin', requireAuth('admin'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const allowedOwners = getAllowedAdminEmails();
     if (!req.auth?.isOwner || !allowedOwners.includes(req.auth.email.toLowerCase())) {
       return res.status(403).json({ error: 'Only the authorized system owner can create Admin accounts.' });
@@ -429,62 +507,59 @@ adminRouter.post('/owner/create-admin', requireAuth('admin'), async (req: Authed
       return res.status(400).json({ error: 'Security PIN must be exactly 4 numeric digits.' });
     }
 
-    const passwordHash = hashPassword(passwordStr);
-    const pinHash = hashPassword(pinStr);
+    const { data: existing, error: exErr } = await supabaseAdmin
+      .from('profiles')
+      .select('id')
+      .eq('email', cleanEmail)
+      .maybeSingle();
+    if (exErr) throw new Error(exErr.message);
+    if (existing) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
 
-    const result = await db.transaction(async (tx) => {
-      const [existing] = await tx
-        .select({ id: profiles.id })
-        .from(profiles)
-        .where(eq(profiles.email, cleanEmail))
-        .limit(1);
-
-      if (existing) {
-        return { ok: false as const, status: 409, error: 'An account with this email already exists.' };
-      }
-
-      const [profile] = await tx
-        .insert(profiles)
-        .values({
-          role: 'admin',
-          fullName: cleanName,
-          email: cleanEmail,
-          passwordHash,
-        })
-        .returning();
-
-      await tx.insert(adminCredentials).values({
-        profileId: profile.id,
-        pinHash,
-        isOwner: false,
-        tokenVersion: 1,
-        createdBy: req.auth!.profileId,
-      });
-
-      return { ok: true as const, profile };
+    const authUserId = await ensureSupabaseAuthUser({
+      email: cleanEmail,
+      password: passwordStr,
+      fullName: cleanName,
+      role: 'admin',
     });
 
-    if (!result.ok) {
-      return res.status(result.status).json({ error: result.error });
+    const { data: provRes, error: provErr } = await supabaseAdmin.rpc('provision_admin_account', {
+      p_auth_user_id: authUserId,
+      p_full_name: cleanName,
+      p_email: cleanEmail,
+      p_phone: null,
+      p_pin: pinStr,
+      p_is_owner: false,
+      p_created_by_profile_id: req.auth.profileId,
+    });
+    if (provErr) throw new Error(provErr.message);
+
+    if (provRes?.profile_id) {
+      await supabaseAdmin
+        .from('profiles')
+        .update({ password_hash: hashPassword(passwordStr), updated_at: new Date().toISOString() })
+        .eq('id', provRes.profile_id);
     }
 
     return res.status(201).json({
       ok: true,
       admin: {
-        email: result.profile.email,
-        fullName: result.profile.fullName,
+        email: cleanEmail,
+        fullName: cleanName,
         isOwner: false,
       },
     });
   } catch (error: any) {
     console.error('Create admin error:', error);
-    return res.status(500).json({ error: 'Failed to create Admin account.' });
+    return res.status(500).json({ error: error.message || 'Failed to create Admin account.' });
   }
 });
 
 // POST /api/admin/owner/reset-pin (Authorized system owner only: via owner session OR verified owner Google ID token)
 adminRouter.post('/owner/reset-pin', async (req, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (isAdminIpRateLimited(clientIp, 10)) {
       return res.status(429).json({ error: 'Too many PIN reset attempts. Please wait 15 minutes.' });
@@ -492,6 +567,7 @@ adminRouter.post('/owner/reset-pin', async (req, res) => {
 
     const allowedOwners = getAllowedAdminEmails();
     let verifiedOwnerEmail: string | null = null;
+    let verifiedOwnerProfileId: number | null = null;
 
     // Method 1: Active authenticated Owner session token
     const authHeader = req.headers.authorization;
@@ -499,19 +575,20 @@ adminRouter.post('/owner/reset-pin', async (req, res) => {
       const token = authHeader.slice('Bearer '.length).trim();
       const session = verifySessionToken(token);
       if (session && session.role === 'admin') {
-        const [cred] = await db
-          .select()
-          .from(adminCredentials)
-          .where(eq(adminCredentials.profileId, session.profileId))
-          .limit(1);
+        const { data: cred } = await supabaseAdmin
+          .from('admin_credentials')
+          .select('is_owner, token_version')
+          .eq('profile_id', session.profileId)
+          .maybeSingle();
         if (
           cred &&
-          cred.isOwner &&
+          cred.is_owner &&
           typeof session.tokenVersion === 'number' &&
-          session.tokenVersion === cred.tokenVersion &&
+          session.tokenVersion === cred.token_version &&
           allowedOwners.includes(session.email.toLowerCase())
         ) {
           verifiedOwnerEmail = session.email.toLowerCase();
+          verifiedOwnerProfileId = session.profileId;
         }
       }
     }
@@ -524,6 +601,13 @@ adminRouter.post('/owner/reset-pin', async (req, res) => {
         const googleEmail = (decoded.email || '').toLowerCase();
         if (googleEmail && allowedOwners.includes(googleEmail)) {
           verifiedOwnerEmail = googleEmail;
+          const { data: ownerProf } = await supabaseAdmin
+            .from('profiles')
+            .select('id')
+            .eq('role', 'admin')
+            .eq('email', googleEmail)
+            .maybeSingle();
+          verifiedOwnerProfileId = ownerProf?.id ?? null;
         }
       } catch {
         recordAdminIpFailure(clientIp);
@@ -540,7 +624,8 @@ adminRouter.post('/owner/reset-pin', async (req, res) => {
 
     if (getEnvAdminSecrets()) {
       return res.status(400).json({
-        error: 'Admin credentials are managed via server environment variables. Update ADMIN_SECURITY_PIN in Settings -> Secrets.',
+        error:
+          'Admin credentials are managed via server environment variables. Update ADMIN_SECURITY_PIN in Settings -> Secrets.',
       });
     }
 
@@ -555,42 +640,69 @@ adminRouter.post('/owner/reset-pin', async (req, res) => {
       return res.status(400).json({ error: 'New Admin password must be at least 8 characters long.' });
     }
 
-    const [targetProfile] = await db
-      .select()
-      .from(profiles)
-      .where(and(eq(profiles.role, 'admin'), eq(profiles.email, cleanTargetEmail)))
-      .limit(1);
-
+    const { data: targetProfile, error: targetErr } = await supabaseAdmin
+      .from('profiles')
+      .select('*')
+      .eq('role', 'admin')
+      .eq('email', cleanTargetEmail)
+      .maybeSingle();
+    if (targetErr) throw new Error(targetErr.message);
     if (!targetProfile) {
       return res.status(404).json({ error: 'Target Admin account not found.' });
     }
 
-    const pinHash = hashPassword(pinStr);
-    await db.transaction(async (tx) => {
-      if (passwordStr) {
-        await tx
-          .update(profiles)
-          .set({ passwordHash: hashPassword(passwordStr), updatedAt: new Date() })
-          .where(eq(profiles.id, targetProfile.id));
-      }
+    const { data: targetCred } = await supabaseAdmin
+      .from('admin_credentials')
+      .select('*')
+      .eq('profile_id', targetProfile.id)
+      .maybeSingle();
 
-      await tx
-        .update(adminCredentials)
-        .set({
-          pinHash,
-          failedAttempts: 0,
-          lockedUntil: null,
-          tokenVersion: sql`${adminCredentials.tokenVersion} + 1`,
-          updatedAt: new Date(),
+    let targetAuthUserId: string | null = targetProfile.auth_user_id || null;
+    if (passwordStr) {
+      targetAuthUserId = await ensureSupabaseAuthUser({
+        existingAuthUserId: targetAuthUserId,
+        email: cleanTargetEmail,
+        password: passwordStr,
+        fullName: targetProfile.full_name,
+        role: 'admin',
+      });
+      await supabaseAdmin
+        .from('profiles')
+        .update({
+          auth_user_id: targetAuthUserId,
+          uid: targetAuthUserId,
+          password_hash: hashPassword(passwordStr),
+          updated_at: new Date().toISOString(),
         })
-        .where(eq(adminCredentials.profileId, targetProfile.id));
-    });
+        .eq('id', targetProfile.id);
+    } else if (!targetAuthUserId) {
+      targetAuthUserId = await findAuthUserIdByEmail(cleanTargetEmail);
+    }
+
+    if (targetAuthUserId && verifiedOwnerProfileId) {
+      const { error: provErr } = await supabaseAdmin.rpc('provision_admin_account', {
+        p_auth_user_id: targetAuthUserId,
+        p_full_name: targetProfile.full_name,
+        p_email: cleanTargetEmail,
+        p_phone: targetProfile.phone || null,
+        p_pin: pinStr,
+        p_is_owner: Boolean(targetCred?.is_owner),
+        p_created_by_profile_id: verifiedOwnerProfileId,
+      });
+      if (provErr) throw new Error(provErr.message);
+    } else {
+      const { error: resetPinErr } = await supabaseAdmin.rpc('admin_reset_pin_hash', {
+        p_profile_id: targetProfile.id,
+        p_pin: pinStr,
+      });
+      if (resetPinErr) throw new Error(resetPinErr.message);
+    }
 
     clearAdminIpFailures(clientIp);
     return res.json({ ok: true, email: cleanTargetEmail });
   } catch (error: any) {
     console.error('Owner reset PIN error:', error);
-    return res.status(500).json({ error: 'Failed to reset Admin Security PIN.' });
+    return res.status(500).json({ error: error.message || 'Failed to reset Admin Security PIN.' });
   }
 });
 
@@ -608,77 +720,99 @@ adminRouter.get('/session', requireAuth('admin'), (req: AuthedRequest, res) => {
 // GET /api/admin/dashboard
 adminRouter.get('/dashboard', requireAuth('admin'), async (_req: AuthedRequest, res) => {
   try {
-    const studentRows = await db
-      .select({
-        student: students,
-        profile: {
-          id: profiles.id,
-          fullName: profiles.fullName,
-          phone: profiles.phone,
-          email: profiles.email,
-        },
-      })
-      .from(students)
-      .innerJoin(profiles, eq(students.profileId, profiles.id))
-      .orderBy(desc(students.createdAt));
+    const supabaseAdmin = requireSupabaseAdmin();
 
-    const driverRows = await db
-      .select({
-        driver: drivers,
-        profile: {
-          id: profiles.id,
-          fullName: profiles.fullName,
-          phone: profiles.phone,
-          email: profiles.email,
-        },
-      })
-      .from(drivers)
-      .innerJoin(profiles, eq(drivers.profileId, profiles.id))
-      .orderBy(desc(drivers.createdAt));
+    const [
+      profRes,
+      studentRes,
+      driverRes,
+      docRes,
+      subRes,
+      payRes,
+      bookRes,
+      cancelRes,
+      sosRes,
+      resetRes,
+      notifRes,
+      settings,
+    ] = await Promise.all([
+      supabaseAdmin.from('profiles').select('id, full_name, phone, email'),
+      supabaseAdmin.from('students').select('*').order('created_at', { ascending: false }),
+      supabaseAdmin.from('drivers').select('*').order('created_at', { ascending: false }),
+      supabaseAdmin.from('driver_documents').select('*'),
+      supabaseAdmin.from('subscriptions').select('*').order('created_at', { ascending: false }),
+      supabaseAdmin.from('payments').select('*').order('created_at', { ascending: false }),
+      supabaseAdmin.from('bookings').select('*').order('created_at', { ascending: false }),
+      supabaseAdmin.from('cancellation_requests').select('*').order('created_at', { ascending: false }),
+      supabaseAdmin.from('sos_alerts').select('*').order('created_at', { ascending: false }),
+      supabaseAdmin.from('password_reset_requests').select('*').order('created_at', { ascending: false }),
+      supabaseAdmin
+        .from('notifications')
+        .select('*')
+        .eq('recipient_role', 'admin')
+        .order('created_at', { ascending: false })
+        .limit(30),
+      getPublicSettings(),
+    ]);
 
-    const allDriverDocs = await db.select().from(driverDocuments);
-    const allSubs = await db.select().from(subscriptions).orderBy(desc(subscriptions.createdAt));
-    const allPayments = await db.select().from(payments).orderBy(desc(payments.createdAt));
-    const allBookings = await db.select().from(bookings).orderBy(desc(bookings.createdAt));
-    const allCancellations = await db
-      .select()
-      .from(cancellationRequests)
-      .orderBy(desc(cancellationRequests.createdAt));
-    const allSos = await db.select().from(sosAlerts).orderBy(desc(sosAlerts.createdAt));
-    const allPasswordResets = await db
-      .select()
-      .from(passwordResetRequests)
-      .orderBy(desc(passwordResetRequests.createdAt));
-    const recentNotifs = await db
-      .select()
-      .from(notifications)
-      .where(eq(notifications.recipientRole, 'admin'))
-      .orderBy(desc(notifications.createdAt))
-      .limit(30);
+    for (const r of [
+      profRes,
+      studentRes,
+      driverRes,
+      docRes,
+      subRes,
+      payRes,
+      bookRes,
+      cancelRes,
+      sosRes,
+      resetRes,
+      notifRes,
+    ]) {
+      if (r.error) throw new Error(r.error.message);
+    }
 
-    const settings = await getPublicSettings();
+    const profileMap = new Map<number, { id: number; full_name: string; phone: string | null; email: string }>();
+    for (const p of profRes.data || []) {
+      profileMap.set(p.id, p);
+    }
 
-    const studentsEnriched = studentRows.map((row) => {
+    const allSubs = (subRes.data || []).map(mapSubscriptionRow);
+    const allDriverDocs = (docRes.data || []).map(mapDriverDocumentRow);
+    const allPayments = (payRes.data || []).map(mapPaymentRow);
+    const allBookings = (bookRes.data || []).map(mapBookingRow);
+    const allCancellations = (cancelRes.data || []).map(mapCancellationRow);
+    const allSos = (sosRes.data || []).map(mapSosAlertRow);
+    const recentNotifs = (notifRes.data || []).map(mapNotificationRow);
+
+    const now = new Date();
+
+    const studentsEnriched = (studentRes.data || []).map((row) => {
+      const st = mapStudentRow(row);
+      const prof = profileMap.get(st.profileId);
       const activeSub =
         allSubs.find(
-          (s) => s.studentId === row.student.id && s.status === 'active' && s.expiresAt && s.expiresAt > new Date()
+          (s) => s.studentId === st.id && s.status === 'active' && s.expiresAt && new Date(s.expiresAt) > now
         ) || null;
       return {
-        ...row.student,
-        fullName: row.profile.fullName,
-        phone: row.profile.phone,
-        email: row.profile.email,
+        ...st,
+        fullName: prof?.full_name || 'Student',
+        phone: prof?.phone || '',
+        email: prof?.email || '',
         activeSubscription: activeSub,
       };
     });
 
-    const driversEnriched = driverRows.map((row) => ({
-      ...row.driver,
-      fullName: row.profile.fullName,
-      phone: row.profile.phone,
-      email: row.profile.email,
-      documents: allDriverDocs.filter((d) => d.driverId === row.driver.id),
-    }));
+    const driversEnriched = (driverRes.data || []).map((row) => {
+      const dr = mapDriverRow(row);
+      const prof = profileMap.get(dr.profileId);
+      return {
+        ...dr,
+        fullName: prof?.full_name || 'Driver',
+        phone: prof?.phone || '',
+        email: prof?.email || '',
+        documents: allDriverDocs.filter((d) => d.driverId === dr.id),
+      };
+    });
 
     const studentMap: Record<number, (typeof studentsEnriched)[number]> = {};
     for (const s of studentsEnriched) studentMap[s.id] = s;
@@ -716,30 +850,29 @@ adminRouter.get('/dashboard', requireAuth('admin'), async (_req: AuthedRequest, 
       studentPhone: studentMap[s.studentId]?.phone || '',
     }));
 
-    const now = new Date();
-    const passwordResetsEnriched = allPasswordResets.map((r) => {
+    const passwordResetsEnriched = (resetRes.data || []).map((r) => {
       const effectiveStatus =
-        r.status === 'approved' && r.approvalExpiresAt && r.approvalExpiresAt <= now
+        r.status === 'approved' && r.approval_expires_at && new Date(r.approval_expires_at) <= now
           ? 'expired'
           : r.status;
-      const st = studentMap[r.studentId];
+      const st = studentMap[r.student_id];
       return {
         id: r.id,
-        studentId: r.studentId,
+        studentId: r.student_id,
         studentName: st?.fullName || 'Student',
-        registeredEmail: st?.email || r.submittedEmail,
-        registeredPhone: st?.phone || r.submittedPhone,
-        submittedEmail: r.submittedEmail,
-        submittedPhone: r.submittedPhone,
+        registeredEmail: st?.email || r.submitted_email,
+        registeredPhone: st?.phone || r.submitted_phone,
+        submittedEmail: r.submitted_email,
+        submittedPhone: r.submitted_phone,
         collegeName: st?.collegeName || '',
         collegeIdNumber: st?.collegeIdNumber || '',
         verificationStatus: st?.verificationStatus || 'pending',
         status: effectiveStatus,
-        adminNote: r.adminNote,
-        reviewedAt: r.reviewedAt,
-        approvalExpiresAt: r.approvalExpiresAt,
-        usedAt: r.usedAt,
-        createdAt: r.createdAt,
+        adminNote: r.admin_note ?? null,
+        reviewedAt: r.reviewed_at ?? null,
+        approvalExpiresAt: r.approval_expires_at ?? null,
+        usedAt: r.used_at ?? null,
+        createdAt: r.created_at,
       };
     });
 
@@ -774,32 +907,39 @@ adminRouter.get('/dashboard', requireAuth('admin'), async (_req: AuthedRequest, 
     });
   } catch (error: any) {
     console.error('Admin dashboard error:', error);
-    return res.status(500).json({ error: 'Failed to load admin dashboard.' });
+    return res.status(500).json({ error: error.message || 'Failed to load admin dashboard.' });
   }
 });
 
 // POST /api/admin/students/:id/verify
 adminRouter.post('/students/:id/verify', requireAuth('admin'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const studentId = Number(req.params.id);
+    if (!Number.isInteger(studentId) || studentId <= 0) {
+      return res.status(400).json({ error: 'Invalid student ID.' });
+    }
     const { status, reason } = req.body || {};
     if (status !== 'approved' && status !== 'rejected') {
       return res.status(400).json({ error: 'Status must be approved or rejected.' });
     }
 
-    const [updated] = await db
-      .update(students)
-      .set({
-        verificationStatus: status,
-        rejectionReason: status === 'rejected' ? String(reason || 'Document mismatch').trim() : null,
-        verifiedBy: req.auth!.profileId,
-        verifiedAt: new Date(),
+    const { data: updatedRow, error } = await supabaseAdmin
+      .from('students')
+      .update({
+        verification_status: status,
+        rejection_reason: status === 'rejected' ? String(reason || 'Document mismatch').trim() : null,
+        verified_by: req.auth!.profileId,
+        verified_at: new Date().toISOString(),
       })
-      .where(eq(students.id, studentId))
-      .returning();
+      .eq('id', studentId)
+      .select('*')
+      .maybeSingle();
 
-    if (!updated) return res.status(404).json({ error: 'Student not found.' });
+    if (error) throw new Error(error.message);
+    if (!updatedRow) return res.status(404).json({ error: 'Student not found.' });
 
+    const updated = mapStudentRow(updatedRow);
     const settings = await getPublicSettings();
 
     if (status === 'approved') {
@@ -834,93 +974,72 @@ adminRouter.post('/students/:id/verify', requireAuth('admin'), async (req: Authe
     return res.json({ student: updated });
   } catch (error: any) {
     console.error('Student verify error:', error);
-    return res.status(500).json({ error: 'Failed to update student verification.' });
+    return res.status(500).json({ error: error.message || 'Failed to update student verification.' });
   }
 });
 
 // POST /api/admin/payments/:id/verify
 adminRouter.post('/payments/:id/verify', requireAuth('admin'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
+    if (!req.auth || req.auth.role !== 'admin' || !Number.isInteger(req.auth.profileId) || req.auth.profileId <= 0) {
+      return res.status(403).json({ error: 'Admin authorization required.' });
+    }
     const paymentId = Number(req.params.id);
+    if (!Number.isInteger(paymentId) || paymentId <= 0) {
+      return res.status(400).json({ error: 'Invalid payment ID.' });
+    }
     const { status, note } = req.body || {};
     if (status !== 'approved' && status !== 'rejected') {
       return res.status(400).json({ error: 'Status must be approved or rejected.' });
     }
 
-    const settings = await getPublicSettings();
-
-    const outcome = await db.transaction(async (tx) => {
-      const [payment] = await tx.select().from(payments).where(eq(payments.id, paymentId)).limit(1);
-      if (!payment) throw new Error('Payment record not found.');
-      if (payment.status !== 'pending') {
-        throw new Error(`Payment has already been ${payment.status}.`);
-      }
-
-      if (status === 'approved') {
-        const startsAt = new Date();
-        const expiresAt = new Date(
-          startsAt.getTime() + settings.subscriptionDays * 24 * 60 * 60 * 1000
-        );
-
-        await tx
-          .update(subscriptions)
-          .set({ status: 'expired' })
-          .where(and(eq(subscriptions.studentId, payment.studentId), eq(subscriptions.status, 'active')));
-
-        const [sub] = await tx
-          .insert(subscriptions)
-          .values({
-            studentId: payment.studentId,
-            planName: `UNIQRIDE ${settings.subscriptionDays}-Day EV Pass`,
-            amountInr: payment.amountInr,
-            durationDays: settings.subscriptionDays,
-            status: 'active',
-            startsAt,
-            expiresAt,
-            expiryReminderSent: false,
-          })
-          .returning();
-
-        const [updatedPayment] = await tx
-          .update(payments)
-          .set({
-            status: 'approved',
-            subscriptionId: sub.id,
-            adminNote: note ? String(note).trim() : 'Verified by Admin',
-            reviewedBy: req.auth!.profileId,
-            reviewedAt: new Date(),
-          })
-          .where(eq(payments.id, paymentId))
-          .returning();
-
-        return { payment: updatedPayment, subscription: sub };
-      } else {
-        const [updatedPayment] = await tx
-          .update(payments)
-          .set({
-            status: 'rejected',
-            adminNote: note ? String(note).trim() : 'UTR or payment proof could not be verified',
-            reviewedBy: req.auth!.profileId,
-            reviewedAt: new Date(),
-          })
-          .where(eq(payments.id, paymentId))
-          .returning();
-
-        return { payment: updatedPayment, subscription: null };
-      }
+    const { data: rpcOutcome, error: rpcErr } = await supabaseAdmin.rpc('admin_verify_payment', {
+      p_payment_id: paymentId,
+      p_decision: status,
+      p_admin_note: note ? String(note).trim() : null,
+      p_admin_profile_id: req.auth!.profileId,
     });
+    if (rpcErr) throw new Error(rpcErr.message);
+
+    const { data: updatedPaymentRow, error: payFetchErr } = await supabaseAdmin
+      .from('payments')
+      .select('*')
+      .eq('id', paymentId)
+      .single();
+    if (payFetchErr || !updatedPaymentRow) {
+      throw new Error(payFetchErr?.message || 'Failed to load verified payment.');
+    }
+
+    let createdSubRow: any = null;
+    const subId = rpcOutcome?.subscription_id ?? updatedPaymentRow.subscription_id;
+    if (status === 'approved' && subId) {
+      const { data: subRow, error: subErr } = await supabaseAdmin
+        .from('subscriptions')
+        .select('*')
+        .eq('id', subId)
+        .maybeSingle();
+      if (subErr) throw new Error(subErr.message);
+      createdSubRow = subRow;
+    }
+
+    const outcome = {
+      payment: mapPaymentRow(updatedPaymentRow),
+      subscription: createdSubRow ? mapSubscriptionRow(createdSubRow) : null,
+    };
 
     if (status === 'approved' && outcome.subscription) {
+      const expDate = new Date(outcome.subscription.expiresAt!);
       await appendStudentChatMessage({
         studentId: outcome.payment.studentId,
         senderRole: 'assistant',
         messageType: 'status_card',
-        content: `Payment verified (UTR: ${outcome.payment.utrNumber})! Subscription activated: Your 28-day EV Pass is active until ${outcome.subscription.expiresAt!.toLocaleDateString('en-IN')}. You can now pre-book EV bike rides.`,
+        content: `Payment verified (UTR: ${outcome.payment.utrNumber})! Subscription activated: Your 28-day EV Pass is active until ${expDate.toLocaleDateString('en-IN')}. You can now pre-book EV bike rides.`,
         metadataJson: {
           event: 'subscription_activated',
           paymentId: outcome.payment.id,
           subscriptionId: outcome.subscription.id,
-          expiresAt: outcome.subscription.expiresAt!.toISOString(),
+          expiresAt: expDate.toISOString(),
         },
       });
     } else {
@@ -948,28 +1067,37 @@ adminRouter.post('/payments/:id/verify', requireAuth('admin'), async (req: Authe
 // POST /api/admin/drivers/:id/approve
 adminRouter.post('/drivers/:id/approve', requireAuth('admin'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const driverId = Number(req.params.id);
+    if (!Number.isInteger(driverId) || driverId <= 0) {
+      return res.status(400).json({ error: 'Invalid driver ID.' });
+    }
     const { status, reason } = req.body || {};
     if (status !== 'approved' && status !== 'rejected') {
       return res.status(400).json({ error: 'Status must be approved or rejected.' });
     }
 
-    const [updated] = await db
-      .update(drivers)
-      .set({
-        approvalStatus: status,
-        rejectionReason: status === 'rejected' ? String(reason || 'Document check failed').trim() : null,
-        approvedBy: req.auth!.profileId,
-        approvedAt: new Date(),
-        isOnline: status === 'rejected' ? false : undefined,
-      })
-      .where(eq(drivers.id, driverId))
-      .returning();
+    const updatePayload: Record<string, unknown> = {
+      approval_status: status,
+      rejection_reason: status === 'rejected' ? String(reason || 'Document check failed').trim() : null,
+      approved_by: req.auth!.profileId,
+      approved_at: new Date().toISOString(),
+    };
+    if (status === 'rejected') {
+      updatePayload.is_online = false;
+    }
 
-    if (!updated) return res.status(404).json({ error: 'Driver not found.' });
+    const { data: updatedRow, error } = await supabaseAdmin
+      .from('drivers')
+      .update(updatePayload)
+      .eq('id', driverId)
+      .select('*')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!updatedRow) return res.status(404).json({ error: 'Driver not found.' });
 
     broadcastToDriver(driverId, 'driver:refresh', { reason: `approval_${status}` });
-    return res.json({ driver: updated });
+    return res.json({ driver: mapDriverRow(updatedRow) });
   } catch {
     return res.status(500).json({ error: 'Failed to update driver approval.' });
   }
@@ -978,98 +1106,108 @@ adminRouter.post('/drivers/:id/approve', requireAuth('admin'), async (req: Authe
 // POST /api/admin/bookings/:id/assign
 adminRouter.post('/bookings/:id/assign', requireAuth('admin'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const bookingId = Number(req.params.id);
     const { driverId, reject, reason } = req.body || {};
 
-    const result = await db.transaction(async (tx) => {
-      const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).limit(1);
-      if (!booking) throw new Error('Booking not found.');
+    const { data: bookingRow, error: bookErr } = await supabaseAdmin
+      .from('bookings')
+      .select('*')
+      .eq('id', bookingId)
+      .maybeSingle();
+    if (bookErr) throw new Error(bookErr.message);
+    if (!bookingRow) throw new Error('Booking not found.');
 
-      if (reject) {
-        const [rejected] = await tx
-          .update(bookings)
-          .set({
-            status: 'rejected',
-            rejectionReason: String(reason || 'No EV bikes available for selected time slot.').trim(),
-          })
-          .where(eq(bookings.id, bookingId))
-          .returning();
-        return { rejected: true, booking: rejected, driverRow: null };
-      }
-
-      const dId = Number(driverId);
-      if (!dId) throw new Error('Select an approved EV bike driver to assign.');
-
-      const [driverRow] = await tx
-        .select({
-          driver: drivers,
-          profile: profiles,
+    if (reject) {
+      const { data: rejectedRow, error: rejErr } = await supabaseAdmin
+        .from('bookings')
+        .update({
+          status: 'rejected',
+          rejection_reason: String(reason || 'No EV bikes available for selected time slot.').trim(),
         })
-        .from(drivers)
-        .innerJoin(profiles, eq(drivers.profileId, profiles.id))
-        .where(eq(drivers.id, dId))
-        .limit(1);
+        .eq('id', bookingId)
+        .select('*')
+        .single();
+      if (rejErr || !rejectedRow) throw new Error(rejErr?.message || 'Failed to reject booking.');
 
-      if (!driverRow || driverRow.driver.approvalStatus !== 'approved') {
-        throw new Error('Selected driver is not approved.');
-      }
-
-      const [assigned] = await tx
-        .update(bookings)
-        .set({
-          driverId: dId,
-          status: 'driver_assigned',
-          rejectionReason: null,
-        })
-        .where(eq(bookings.id, bookingId))
-        .returning();
-
-      return { rejected: false, booking: assigned, driverRow };
-    });
-
-    if (result.rejected) {
+      const booking = mapBookingRow(rejectedRow);
       await appendStudentChatMessage({
-        studentId: result.booking.studentId,
+        studentId: booking.studentId,
         senderRole: 'assistant',
         messageType: 'status_card',
-        content: `Booking rejected (${result.booking.bookingCode}): ${result.booking.rejectionReason}`,
+        content: `Booking rejected (${booking.bookingCode}): ${booking.rejectionReason}`,
         metadataJson: {
           event: 'booking_rejected',
-          bookingId: result.booking.id,
-          bookingCode: result.booking.bookingCode,
-          reason: result.booking.rejectionReason,
+          bookingId: booking.id,
+          bookingCode: booking.bookingCode,
+          reason: booking.rejectionReason,
         },
       });
-      broadcastToStudent(result.booking.studentId, 'student:refresh', { reason: 'booking_rejected' });
-    } else if (result.driverRow) {
-      await appendStudentChatMessage({
-        studentId: result.booking.studentId,
-        senderRole: 'assistant',
-        messageType: 'status_card',
-        content: `Booking confirmed (${result.booking.bookingCode}) & Driver assigned! ${result.driverRow.profile.fullName} (${result.driverRow.driver.evBikeModel} · ${result.driverRow.driver.vehicleRegNumber}) is reviewing your ride request.`,
-        metadataJson: {
-          event: 'driver_assigned',
-          bookingId: result.booking.id,
-          bookingCode: result.booking.bookingCode,
-          driverName: result.driverRow.profile.fullName,
-          evBikeModel: result.driverRow.driver.evBikeModel,
-          vehicleRegNumber: result.driverRow.driver.vehicleRegNumber,
-        },
-      });
-
-      await createNotification({
-        recipientProfileId: result.driverRow.profile.id,
-        recipientRole: 'driver',
-        title: `New Ride Assigned (${result.booking.bookingCode})`,
-        body: `${result.booking.pickupAddress} → ${result.booking.dropAddress} on ${result.booking.rideDate} at ${result.booking.pickupTime}`,
-        eventType: 'booking_assigned',
-      });
-
-      broadcastToDriver(result.driverRow.driver.id, 'driver:booking_assigned', result.booking);
-      broadcastToStudent(result.booking.studentId, 'student:refresh', { reason: 'driver_assigned' });
+      broadcastToStudent(booking.studentId, 'student:refresh', { reason: 'booking_rejected' });
+      return res.json({ booking });
     }
 
-    return res.json({ booking: result.booking });
+    const dId = Number(driverId);
+    if (!dId) throw new Error('Select an approved EV bike driver to assign.');
+
+    const { data: driverRow, error: drvErr } = await supabaseAdmin
+      .from('drivers')
+      .select('*')
+      .eq('id', dId)
+      .maybeSingle();
+    if (drvErr) throw new Error(drvErr.message);
+    if (!driverRow || driverRow.approval_status !== 'approved') {
+      throw new Error('Selected driver is not approved.');
+    }
+
+    const { data: driverProfile, error: dpErr } = await supabaseAdmin
+      .from('profiles')
+      .select('id, full_name')
+      .eq('id', driverRow.profile_id)
+      .single();
+    if (dpErr || !driverProfile) throw new Error('Driver profile not found.');
+
+    const { data: assignedRow, error: assignErr } = await supabaseAdmin
+      .from('bookings')
+      .update({
+        driver_id: dId,
+        status: 'driver_assigned',
+        rejection_reason: null,
+      })
+      .eq('id', bookingId)
+      .select('*')
+      .single();
+    if (assignErr || !assignedRow) throw new Error(assignErr?.message || 'Failed to assign driver.');
+
+    const assigned = mapBookingRow(assignedRow);
+
+    await appendStudentChatMessage({
+      studentId: assigned.studentId,
+      senderRole: 'assistant',
+      messageType: 'status_card',
+      content: `Booking confirmed (${assigned.bookingCode}) & Driver assigned! ${driverProfile.full_name} (${driverRow.ev_bike_model} · ${driverRow.vehicle_reg_number}) is reviewing your ride request.`,
+      metadataJson: {
+        event: 'driver_assigned',
+        bookingId: assigned.id,
+        bookingCode: assigned.bookingCode,
+        driverName: driverProfile.full_name,
+        evBikeModel: driverRow.ev_bike_model,
+        vehicleRegNumber: driverRow.vehicle_reg_number,
+      },
+    });
+
+    await createNotification({
+      recipientProfileId: driverProfile.id,
+      recipientRole: 'driver',
+      title: `New Ride Assigned (${assigned.bookingCode})`,
+      body: `${assigned.pickupAddress} → ${assigned.dropAddress} on ${assigned.rideDate} at ${assigned.pickupTime}`,
+      eventType: 'booking_assigned',
+    });
+
+    broadcastToDriver(driverRow.id, 'driver:booking_assigned', assigned);
+    broadcastToStudent(assigned.studentId, 'student:refresh', { reason: 'driver_assigned' });
+
+    return res.json({ booking: assigned });
   } catch (error: any) {
     console.error('Assign driver error:', error);
     return res.status(400).json({ error: error.message || 'Failed to update booking.' });
@@ -1079,62 +1217,70 @@ adminRouter.post('/bookings/:id/assign', requireAuth('admin'), async (req: Authe
 // POST /api/admin/cancellations/:id/review
 adminRouter.post('/cancellations/:id/review', requireAuth('admin'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const cancelId = Number(req.params.id);
     const { status, note } = req.body || {};
     if (status !== 'approved' && status !== 'rejected') {
       return res.status(400).json({ error: 'Status must be approved or rejected.' });
     }
 
-    const updated = await db.transaction(async (tx) => {
-      const [reqRow] = await tx
-        .select()
-        .from(cancellationRequests)
-        .where(eq(cancellationRequests.id, cancelId))
-        .limit(1);
-      if (!reqRow) throw new Error('Cancellation request not found.');
-      if (reqRow.status !== 'pending') throw new Error('Already reviewed.');
+    const { data: reqRow, error: fetchErr } = await supabaseAdmin
+      .from('cancellation_requests')
+      .select('*')
+      .eq('id', cancelId)
+      .maybeSingle();
+    if (fetchErr) throw new Error(fetchErr.message);
+    if (!reqRow) throw new Error('Cancellation request not found.');
+    if (reqRow.status !== 'pending') throw new Error('Already reviewed.');
 
-      const [reviewed] = await tx
-        .update(cancellationRequests)
-        .set({
-          status,
-          adminNote: note ? String(note).trim() : null,
-          reviewedBy: req.auth!.profileId,
-          reviewedAt: new Date(),
-        })
-        .where(eq(cancellationRequests.id, cancelId))
-        .returning();
+    const { data: reviewedRow, error: updErr } = await supabaseAdmin
+      .from('cancellation_requests')
+      .update({
+        status,
+        admin_note: note ? String(note).trim() : null,
+        reviewed_by: req.auth!.profileId,
+        reviewed_at: new Date().toISOString(),
+      })
+      .eq('id', cancelId)
+      .eq('status', 'pending')
+      .select('*')
+      .single();
+    if (updErr || !reviewedRow) throw new Error(updErr?.message || 'Failed to update cancellation.');
 
-      const [bk] = await tx.select().from(bookings).where(eq(bookings.id, reqRow.bookingId)).limit(1);
+    const { data: bkRow } = await supabaseAdmin
+      .from('bookings')
+      .select('*')
+      .eq('id', reqRow.booking_id)
+      .maybeSingle();
 
-      if (status === 'approved' && bk) {
-        await tx.update(bookings).set({ status: 'cancelled' }).where(eq(bookings.id, bk.id));
-      }
+    if (status === 'approved' && bkRow) {
+      await supabaseAdmin.from('bookings').update({ status: 'cancelled' }).eq('id', bkRow.id);
+    }
 
-      return { reviewed, booking: bk };
-    });
+    const reviewed = mapCancellationRow(reviewedRow);
+    const booking = bkRow ? mapBookingRow(bkRow) : null;
 
     await appendStudentChatMessage({
-      studentId: updated.reviewed.studentId,
+      studentId: reviewed.studentId,
       senderRole: 'assistant',
       messageType: 'status_card',
       content:
         status === 'approved'
-          ? `Cancellation approved for booking ${updated.booking?.bookingCode || ''}.`
-          : `Cancellation rejected for booking ${updated.booking?.bookingCode || ''}. ${updated.reviewed.adminNote || ''}`,
+          ? `Cancellation approved for booking ${booking?.bookingCode || ''}.`
+          : `Cancellation rejected for booking ${booking?.bookingCode || ''}. ${reviewed.adminNote || ''}`,
       metadataJson: {
         event: status === 'approved' ? 'cancellation_approved' : 'cancellation_rejected',
-        bookingId: updated.reviewed.bookingId,
+        bookingId: reviewed.bookingId,
         status,
       },
     });
 
-    if (updated.booking?.driverId) {
-      broadcastToDriver(updated.booking.driverId, 'driver:refresh', { reason: `cancellation_${status}` });
+    if (booking?.driverId) {
+      broadcastToDriver(booking.driverId, 'driver:refresh', { reason: `cancellation_${status}` });
     }
-    broadcastToStudent(updated.reviewed.studentId, 'student:refresh', { reason: `cancellation_${status}` });
+    broadcastToStudent(reviewed.studentId, 'student:refresh', { reason: `cancellation_${status}` });
 
-    return res.json(updated);
+    return res.json({ reviewed, booking });
   } catch (error: any) {
     return res.status(400).json({ error: error.message || 'Failed to review cancellation.' });
   }
@@ -1143,23 +1289,29 @@ adminRouter.post('/cancellations/:id/review', requireAuth('admin'), async (req: 
 // POST /api/admin/sos/:id/update
 adminRouter.post('/sos/:id/update', requireAuth('admin'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const sosId = Number(req.params.id);
     const { status } = req.body || {};
     if (status !== 'acknowledged' && status !== 'resolved') {
       return res.status(400).json({ error: 'Status must be acknowledged or resolved.' });
     }
 
-    const [updated] = await db
-      .update(sosAlerts)
-      .set({
-        status,
-        resolvedBy: status === 'resolved' ? req.auth!.profileId : undefined,
-        resolvedAt: status === 'resolved' ? new Date() : undefined,
-      })
-      .where(eq(sosAlerts.id, sosId))
-      .returning();
+    const updatePayload: Record<string, unknown> = { status };
+    if (status === 'resolved') {
+      updatePayload.resolved_by = req.auth!.profileId;
+      updatePayload.resolved_at = new Date().toISOString();
+    }
 
-    if (!updated) return res.status(404).json({ error: 'SOS alert not found.' });
+    const { data: updatedRow, error } = await supabaseAdmin
+      .from('sos_alerts')
+      .update(updatePayload)
+      .eq('id', sosId)
+      .select('*')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!updatedRow) return res.status(404).json({ error: 'SOS alert not found.' });
+
+    const updated = mapSosAlertRow(updatedRow);
 
     await appendStudentChatMessage({
       studentId: updated.studentId,
@@ -1186,50 +1338,54 @@ adminRouter.post('/sos/:id/update', requireAuth('admin'), async (req: AuthedRequ
 // POST /api/admin/password-resets/:id/review
 adminRouter.post('/password-resets/:id/review', requireAuth('admin'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const requestId = Number(req.params.id);
     const { status, note } = req.body || {};
     if (status !== 'approved' && status !== 'rejected') {
       return res.status(400).json({ error: 'Status must be approved or rejected.' });
     }
 
-    const updated = await db.transaction(async (tx) => {
-      const [reqRow] = await tx
-        .select()
-        .from(passwordResetRequests)
-        .where(eq(passwordResetRequests.id, requestId))
-        .limit(1);
+    const { data: reqRow, error: fetchErr } = await supabaseAdmin
+      .from('password_reset_requests')
+      .select('*')
+      .eq('id', requestId)
+      .maybeSingle();
+    if (fetchErr) throw new Error(fetchErr.message);
+    if (!reqRow) throw new Error('Password reset request not found.');
+    if (reqRow.status !== 'pending') {
+      throw new Error(`Password reset request has already been ${reqRow.status}.`);
+    }
 
-      if (!reqRow) throw new Error('Password reset request not found.');
-      if (reqRow.status !== 'pending') {
-        throw new Error(`Password reset request has already been ${reqRow.status}.`);
-      }
+    const approvalExpiresAt =
+      status === 'approved' ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
 
-      const approvalExpiresAt =
-        status === 'approved' ? new Date(Date.now() + 15 * 60 * 1000) : null;
-
-      const [reviewed] = await tx
-        .update(passwordResetRequests)
-        .set({
-          status,
-          adminNote: note ? String(note).trim() : status === 'approved' ? 'Approved by Admin' : 'Rejected by Admin',
-          reviewedBy: req.auth!.profileId,
-          reviewedAt: new Date(),
-          approvalExpiresAt,
-        })
-        .where(eq(passwordResetRequests.id, requestId))
-        .returning();
-
-      return reviewed;
-    });
+    const { data: updated, error: updErr } = await supabaseAdmin
+      .from('password_reset_requests')
+      .update({
+        status,
+        admin_note: note
+          ? String(note).trim()
+          : status === 'approved'
+            ? 'Approved by Admin'
+            : 'Rejected by Admin',
+        reviewed_by: req.auth!.profileId,
+        reviewed_at: new Date().toISOString(),
+        approval_expires_at: approvalExpiresAt,
+      })
+      .eq('id', requestId)
+      .eq('status', 'pending')
+      .select('*')
+      .single();
+    if (updErr || !updated) throw new Error(updErr?.message || 'Failed to update password reset request.');
 
     await appendStudentChatMessage({
-      studentId: updated.studentId,
+      studentId: updated.student_id,
       senderRole: 'assistant',
       messageType: 'status_card',
       content:
         status === 'approved'
           ? 'Admin approved your password reset request. Your password reset option is now unlocked in the chatbox (valid for 15 minutes).'
-          : `Your password reset request was rejected by Admin.${updated.adminNote ? ` Reason: ${updated.adminNote}` : ''}`,
+          : `Your password reset request was rejected by Admin.${updated.admin_note ? ` Reason: ${updated.admin_note}` : ''}`,
       metadataJson: {
         event: `password_reset_${status}`,
         requestId: updated.id,
@@ -1237,15 +1393,15 @@ adminRouter.post('/password-resets/:id/review', requireAuth('admin'), async (req
       },
     });
 
-    broadcastToStudent(updated.studentId, 'student:refresh', { reason: `password_reset_${status}` });
+    broadcastToStudent(updated.student_id, 'student:refresh', { reason: `password_reset_${status}` });
     return res.json({
       request: {
         id: updated.id,
-        studentId: updated.studentId,
+        studentId: updated.student_id,
         status: updated.status,
-        adminNote: updated.adminNote,
-        reviewedAt: updated.reviewedAt,
-        approvalExpiresAt: updated.approvalExpiresAt,
+        adminNote: updated.admin_note,
+        reviewedAt: updated.reviewed_at,
+        approvalExpiresAt: updated.approval_expires_at,
       },
     });
   } catch (error: any) {
@@ -1269,16 +1425,20 @@ adminRouter.post('/settings', requireAuth('admin'), async (req: AuthedRequest, r
     if (upiId !== undefined) await setSetting('upi_id', String(upiId).trim());
     if (upiPayeeName !== undefined) await setSetting('upi_payee_name', String(upiPayeeName).trim());
     if (subscriptionPriceInr !== undefined) {
-      await setSetting('subscription_price_inr', String(Number(subscriptionPriceInr) || 1250));
+      const parsedPrice = Math.floor(Number(subscriptionPriceInr));
+      const safePrice = Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : 1250;
+      await setSetting('subscription_price_inr', String(safePrice));
     }
     if (subscriptionDays !== undefined) {
-      await setSetting('subscription_days', String(Number(subscriptionDays) || 28));
+      const parsedDays = Math.floor(Number(subscriptionDays));
+      const safeDays = Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : 28;
+      await setSetting('subscription_days', String(safeDays));
     }
     if (emergencyContactPhone !== undefined) {
       await setSetting('emergency_contact_phone', String(emergencyContactPhone).trim());
     }
     if (upiQrImageData) {
-      const qrUrl = saveBase64Image(upiQrImageData, 'upi_qr');
+      const qrUrl = await saveBase64Image(upiQrImageData, 'upi_qr');
       await setSetting('upi_qr_image_url', qrUrl);
     }
 
@@ -1293,6 +1453,7 @@ adminRouter.post('/settings', requireAuth('admin'), async (req: AuthedRequest, r
 // POST /api/admin/announcements
 adminRouter.post('/announcements', requireAuth('admin'), async (req: AuthedRequest, res) => {
   try {
+    const supabaseAdmin = requireSupabaseAdmin();
     const { message } = req.body || {};
     if (!message?.trim()) {
       return res.status(400).json({ error: 'Announcement message cannot be empty.' });
@@ -1300,8 +1461,10 @@ adminRouter.post('/announcements', requireAuth('admin'), async (req: AuthedReque
     const clean = String(message).trim();
     await setSetting('service_announcement', clean);
 
-    const allStudents = await db.select({ id: students.id }).from(students);
-    for (const s of allStudents) {
+    const { data: allStudents, error } = await supabaseAdmin.from('students').select('id');
+    if (error) throw new Error(error.message);
+
+    for (const s of allStudents || []) {
       await appendStudentChatMessage({
         studentId: s.id,
         senderRole: 'assistant',
@@ -1312,7 +1475,7 @@ adminRouter.post('/announcements', requireAuth('admin'), async (req: AuthedReque
     }
 
     broadcastToAllStudents('student:refresh', { reason: 'announcement' });
-    return res.json({ ok: true, count: allStudents.length });
+    return res.json({ ok: true, count: (allStudents || []).length });
   } catch {
     return res.status(500).json({ error: 'Failed to broadcast announcement.' });
   }
