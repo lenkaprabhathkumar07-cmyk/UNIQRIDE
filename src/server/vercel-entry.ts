@@ -1,7 +1,14 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { createApiApp } from '../src/server/app.ts';
+import { createApiApp } from './app.ts';
 
-const app = createApiApp();
+let cachedApp: ReturnType<typeof createApiApp> | null = null;
+
+function getApp() {
+  if (!cachedApp) {
+    cachedApp = createApiApp();
+  }
+  return cachedApp;
+}
 
 export default function handler(req: IncomingMessage, res: ServerResponse) {
   try {
@@ -16,9 +23,19 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
       const qs = parsedUrl.searchParams.toString();
       req.url = `/api${qs ? `?${qs}` : ''}`;
     }
-  } catch {
-    // Keep original req.url if URL parsing fails
-  }
 
-  return app(req as Parameters<typeof app>[0], res as Parameters<typeof app>[1]);
+    const app = getApp();
+    return app(req as Parameters<typeof app>[0], res as Parameters<typeof app>[1]);
+  } catch (err) {
+    console.error('Vercel API handler error:', err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(
+        JSON.stringify({
+          error: err instanceof Error ? err.message : 'Serverless API initialization failed',
+        })
+      );
+    }
+  }
 }
