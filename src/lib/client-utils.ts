@@ -106,15 +106,32 @@ export function formatTime(iso: string | Date): string {
   return d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
 }
 
+function formatIstDateYmd(date: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
 export function getUpcomingDates(days = 7): { value: string; label: string; sub: string }[] {
   const list: { value: string; label: string; sub: string }[] = [];
+  const now = new Date();
   for (let i = 0; i <= days; i++) {
-    const d = new Date();
-    d.setDate(d.getDate() + i);
-    const value = d.toISOString().slice(0, 10);
+    const d = new Date(now.getTime() + i * 24 * 60 * 60 * 1000);
+    const value = formatIstDateYmd(d);
     const label =
-      i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : d.toLocaleDateString('en-IN', { weekday: 'short' });
-    const sub = d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+      i === 0
+        ? 'Today'
+        : i === 1
+          ? 'Tomorrow'
+          : d.toLocaleDateString('en-IN', { weekday: 'short', timeZone: 'Asia/Kolkata' });
+    const sub = d.toLocaleDateString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      timeZone: 'Asia/Kolkata',
+    });
     list.push({ value, label, sub });
   }
   return list;

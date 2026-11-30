@@ -172,6 +172,7 @@ export default function StudentPortal() {
   const [token, setToken] = useState<string | null>(null);
   const [studentState, setStudentState] = useState<StudentState | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
+  const [syncFallbackActive, setSyncFallbackActive] = useState(false);
 
   // Guest onboarding state
   const [guestStep, setGuestStep] = useState<GuestStep>('choose_action');
@@ -279,7 +280,15 @@ export default function StudentPortal() {
       const data = await apiFetch<StudentState>('/api/student/state', {}, authToken);
       setStudentState(data);
     } catch (err: unknown) {
-      console.error('Refresh student state error:', err);
+      const msg = err instanceof Error ? err.message : 'Failed to load student status.';
+      if (msg.toLowerCase().includes('unauthorized')) {
+        void signOutSupabase();
+        setToken(null);
+        setStudentState(null);
+        setErrorBanner('Your session expired. Please sign in again.');
+      } else {
+        console.error('Refresh student state error:', err);
+      }
     }
   }, []);
 
@@ -300,6 +309,7 @@ export default function StudentPortal() {
   useEffect(() => {
     if (!token) {
       setWsConnected(false);
+      setSyncFallbackActive(false);
       return;
     }
 
@@ -315,6 +325,7 @@ export default function StudentPortal() {
         ws = new WebSocket(getWsUrl());
       } catch {
         setWsConnected(false);
+        setSyncFallbackActive(true);
         return;
       }
       ws.onopen = () => {
@@ -327,6 +338,7 @@ export default function StudentPortal() {
           if (msg.type === 'auth:ok') {
             hasEverConnected = true;
             setWsConnected(true);
+            setSyncFallbackActive(false);
           } else if (msg.type === 'chat:message') {
             const incoming = msg.payload as ChatMessage;
             setStudentState((prev) => {
@@ -362,6 +374,7 @@ export default function StudentPortal() {
       };
       ws.onclose = () => {
         setWsConnected(false);
+        setSyncFallbackActive(true);
         failedAttempts += 1;
         if (!unmounted && (hasEverConnected || failedAttempts < 2)) {
           reconnectTimer = setTimeout(connect, hasEverConnected ? 2500 : 4000);
@@ -997,31 +1010,35 @@ export default function StudentPortal() {
       }
     }
 
-    await apiFetch(
-      '/api/student/chat',
-      {
-        method: 'POST',
-        body: JSON.stringify({ content: `Show my ${kind}` }),
-      },
-      token
-    );
-    setStudentState((prev) =>
-      prev
-        ? {
-            ...prev,
-            messages: [
-              ...prev.messages,
-              {
-                id: `local-${Date.now()}`,
-                senderRole: 'assistant',
-                messageType: 'status_card',
-                content: text,
-                createdAt: new Date().toISOString(),
-              },
-            ],
-          }
-        : prev
-    );
+    try {
+      await apiFetch(
+        '/api/student/chat',
+        {
+          method: 'POST',
+          body: JSON.stringify({ content: `Show my ${kind}` }),
+        },
+        token
+      );
+      setStudentState((prev) =>
+        prev
+          ? {
+              ...prev,
+              messages: [
+                ...prev.messages,
+                {
+                  id: `local-${Date.now()}`,
+                  senderRole: 'assistant',
+                  messageType: 'status_card',
+                  content: text,
+                  createdAt: new Date().toISOString(),
+                },
+              ],
+            }
+          : prev
+      );
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to load summary.');
+    }
   };
 
   // SOS Countdown & Trigger
@@ -1330,7 +1347,9 @@ export default function StudentPortal() {
                     : token
                       ? wsConnected
                         ? 'Online · Live updates active'
-                        : 'Connecting live channel...'
+                        : syncFallbackActive
+                          ? 'Online · Auto-sync active'
+                          : 'Connecting live channel...'
                       : 'Online · Guided student onboarding'}
                 </p>
               </div>

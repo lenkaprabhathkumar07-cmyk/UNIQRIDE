@@ -61,7 +61,11 @@ export default function AdminLoginPage({
   const refreshAuthStatus = useCallback(() => {
     void apiFetch<{ needsOwnerSetup: boolean; hasEnvCredentials: boolean }>('/api/admin/auth-status')
       .then(setAuthStatus)
-      .catch(() => {});
+      .catch((err: unknown) => {
+        setAuthError(
+          err instanceof Error ? err.message : 'Unable to reach UNIQRIDE Admin API.'
+        );
+      });
   }, []);
 
   useEffect(() => {

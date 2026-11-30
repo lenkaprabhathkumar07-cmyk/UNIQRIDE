@@ -93,7 +93,15 @@ export default function DriverPortal() {
       const res = await apiFetch<DriverState>('/api/driver/state', {}, authToken);
       setState(res);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load driver console.');
+      const msg = err instanceof Error ? err.message : 'Failed to load driver console.';
+      if (msg.toLowerCase().includes('unauthorized')) {
+        void signOutSupabase();
+        setToken(null);
+        setState(null);
+        setErrorMsg('Your session expired. Please sign in again.');
+      } else {
+        setErrorMsg(msg);
+      }
     }
   }, []);
 
@@ -395,7 +403,20 @@ export default function DriverPortal() {
             <div className="flex bg-slate-100 p-1 rounded-xl text-xs font-semibold">
               <button
                 type="button"
-                onClick={() => setMode('register')}
+                onClick={() => {
+                  setErrorMsg(null);
+                  setMode('login');
+                }}
+                className={`px-3 py-1.5 rounded-lg ${mode === 'login' ? 'bg-white shadow-sm text-emerald-950' : 'text-slate-600'}`}
+              >
+                Login
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMsg(null);
+                  setMode('register');
+                }}
                 className={`px-3 py-1.5 rounded-lg ${mode === 'register' ? 'bg-white shadow-sm text-emerald-950' : 'text-slate-600'}`}
               >
                 Register

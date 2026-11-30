@@ -1108,6 +1108,9 @@ adminRouter.post('/bookings/:id/assign', requireAuth('admin'), async (req: Authe
   try {
     const supabaseAdmin = requireSupabaseAdmin();
     const bookingId = Number(req.params.id);
+    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+      return res.status(400).json({ error: 'Invalid booking ID.' });
+    }
     const { driverId, reject, reason } = req.body || {};
 
     const { data: bookingRow, error: bookErr } = await supabaseAdmin
@@ -1116,9 +1119,16 @@ adminRouter.post('/bookings/:id/assign', requireAuth('admin'), async (req: Authe
       .eq('id', bookingId)
       .maybeSingle();
     if (bookErr) throw new Error(bookErr.message);
-    if (!bookingRow) throw new Error('Booking not found.');
+    if (!bookingRow) {
+      return res.status(404).json({ error: 'Booking not found.' });
+    }
 
     if (reject) {
+      if (['completed', 'cancelled', 'ride_started'].includes(bookingRow.status)) {
+        return res
+          .status(400)
+          .json({ error: `Cannot reject a booking that is already ${bookingRow.status}.` });
+      }
       const { data: rejectedRow, error: rejErr } = await supabaseAdmin
         .from('bookings')
         .update({
@@ -1147,8 +1157,16 @@ adminRouter.post('/bookings/:id/assign', requireAuth('admin'), async (req: Authe
       return res.json({ booking });
     }
 
+    if (!['pending_admin', 'driver_rejected', 'driver_assigned'].includes(bookingRow.status)) {
+      return res
+        .status(400)
+        .json({ error: `Cannot assign a driver while booking is ${bookingRow.status}.` });
+    }
+
     const dId = Number(driverId);
-    if (!dId) throw new Error('Select an approved EV bike driver to assign.');
+    if (!Number.isInteger(dId) || dId <= 0) {
+      return res.status(400).json({ error: 'Select an approved EV bike driver to assign.' });
+    }
 
     const { data: driverRow, error: drvErr } = await supabaseAdmin
       .from('drivers')
@@ -1219,6 +1237,9 @@ adminRouter.post('/cancellations/:id/review', requireAuth('admin'), async (req: 
   try {
     const supabaseAdmin = requireSupabaseAdmin();
     const cancelId = Number(req.params.id);
+    if (!Number.isInteger(cancelId) || cancelId <= 0) {
+      return res.status(400).json({ error: 'Invalid cancellation request ID.' });
+    }
     const { status, note } = req.body || {};
     if (status !== 'approved' && status !== 'rejected') {
       return res.status(400).json({ error: 'Status must be approved or rejected.' });
@@ -1291,6 +1312,9 @@ adminRouter.post('/sos/:id/update', requireAuth('admin'), async (req: AuthedRequ
   try {
     const supabaseAdmin = requireSupabaseAdmin();
     const sosId = Number(req.params.id);
+    if (!Number.isInteger(sosId) || sosId <= 0) {
+      return res.status(400).json({ error: 'Invalid SOS alert ID.' });
+    }
     const { status } = req.body || {};
     if (status !== 'acknowledged' && status !== 'resolved') {
       return res.status(400).json({ error: 'Status must be acknowledged or resolved.' });
@@ -1340,6 +1364,9 @@ adminRouter.post('/password-resets/:id/review', requireAuth('admin'), async (req
   try {
     const supabaseAdmin = requireSupabaseAdmin();
     const requestId = Number(req.params.id);
+    if (!Number.isInteger(requestId) || requestId <= 0) {
+      return res.status(400).json({ error: 'Invalid password reset request ID.' });
+    }
     const { status, note } = req.body || {};
     if (status !== 'approved' && status !== 'rejected') {
       return res.status(400).json({ error: 'Status must be approved or rejected.' });

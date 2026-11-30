@@ -1140,11 +1140,16 @@ studentRouter.post('/bookings', requireAuth('student'), async (req: AuthedReques
         .json({ error: 'Valid pickup, destination, coordinates, ride date (YYYY-MM-DD), and pickup time (HH:MM) are required.' });
     }
 
-    // Validate 7-day pre-booking window (today up to +7 days)
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const maxDate = new Date();
-    maxDate.setDate(maxDate.getDate() + 7);
-    const maxDateStr = maxDate.toISOString().slice(0, 10);
+    // Validate 7-day pre-booking window (today up to +7 days in IST)
+    const fmtIst = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    const nowMs = Date.now();
+    const todayStr = fmtIst.format(new Date(nowMs));
+    const maxDateStr = fmtIst.format(new Date(nowMs + 7 * 24 * 60 * 60 * 1000));
 
     if (cleanRideDate < todayStr || cleanRideDate > maxDateStr) {
       return res.status(400).json({

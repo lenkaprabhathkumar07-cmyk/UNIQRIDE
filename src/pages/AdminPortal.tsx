@@ -1384,9 +1384,14 @@ export default function AdminPortal({ session, onLogout }: AdminPortalProps) {
                         accept="image/*"
                         onChange={async (e) => {
                           const f = e.target.files?.[0];
-                          if (f) {
+                          if (!f) return;
+                          try {
                             const uri = await compressImageFile(f, 800);
                             setUpiQrData(uri);
+                          } catch (err: unknown) {
+                            setActionMsg(
+                              err instanceof Error ? err.message : 'Invalid UPI QR image file.'
+                            );
                           }
                         }}
                         className="text-xs"

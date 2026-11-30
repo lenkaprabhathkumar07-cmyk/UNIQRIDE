@@ -421,9 +421,22 @@ driverRouter.post('/firebase-login', async (req, res) => {
   try {
     const supabaseAdmin = requireSupabaseAdmin();
     const { idToken } = req.body || {};
-    if (!idToken) return res.status(400).json({ error: 'Missing idToken' });
-    const decoded = await adminAuth.verifyIdToken(idToken);
+    if (!idToken || typeof idToken !== 'string') {
+      return res.status(400).json({ error: 'Missing idToken' });
+    }
+
+    let decoded;
+    try {
+      decoded = await adminAuth.verifyIdToken(idToken);
+    } catch {
+      return res.status(401).json({ error: 'Invalid Google sign-in token.' });
+    }
+
     const email = (decoded.email || '').toLowerCase();
+    if (!email) {
+      return res.status(401).json({ error: 'Google account email is missing from token.' });
+    }
+
     const { data: profile, error: profErr } = await supabaseAdmin
       .from('profiles')
       .select('*')
@@ -448,8 +461,9 @@ driverRouter.post('/firebase-login', async (req, res) => {
     const token = signSessionToken({ profileId: profile.id, role: 'driver', email: profile.email });
     const state = await hydrateDriverState(driver.id);
     return res.json({ token, ...state });
-  } catch {
-    return res.status(401).json({ error: 'Invalid Google sign-in token.' });
+  } catch (error: any) {
+    console.error('Driver firebase-login error:', error);
+    return res.status(500).json({ error: error.message || 'Driver Google login failed.' });
   }
 });
 
